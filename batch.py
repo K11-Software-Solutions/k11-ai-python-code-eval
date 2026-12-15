@@ -89,6 +89,7 @@ def evaluate_batch(repo, policy, evidence, base, reference, candidates, output, 
             target.mkdir(parents=True, exist_ok=True)
             (target / "scorecard.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             (target / "scorecard.md").write_text(score.markdown(report), encoding="utf-8")
+            (target / "scorecard.html").write_text(score.scorecard_html(report), encoding="utf-8")
             statuses = {area["id"]: area["status"] for area in report["areas"]}
             entry.update(verdict=report["verdict"], weight_passing=report["weight_passing"],
                          resolved=statuses.get("testing") == "PASS", failed_tests=report["failed_tests"],
@@ -140,6 +141,48 @@ def markdown(summary):
     return "\n".join([*lines, ""])
 
 
+def leaderboard_html(summary):
+    """Render a self-contained HTML pass@k leaderboard linking to each candidate's HTML scorecard."""
+    esc, ks = score.esc, summary["k"]
+
+    def pk(value):
+        if value is None:
+            return '<span class="o-unverified">n/a</span>'
+        return (f'<span class="pk"><span class="bar"><span style="width:{value * 100:.1f}%"></span></span>'
+                f'{value:.1%}</span>')
+
+    parts = ['<h1>K11 AI Python Code Eval: pass@k</h1>',
+             '<p class="sub">A sample is correct only when all five areas PASS. Resolved counts samples whose required '
+             'tests pass, before scope and anti-gaming checks.</p>',
+             '<section class="hero"><div>' + "".join(f'<div>{esc(name.title())}: <code>{esc(sha)}</code></div>'
+                                                  for name, sha in summary["commits"].items()) +
+             f'</div><div><div class="big">{len(summary["candidates"])}</div><div class="sub" style="margin:0">'
+             f'candidates across {len(summary["models"])} model(s)</div></div></section>']
+    if summary["benchmark_note"]:
+        parts.append(f'<div class="note">{esc(summary["benchmark_note"])}</div>')
+    parts.append('<h2>Leaderboard</h2><table><tr><th>Model</th>' +
+                 "".join(f'<th class="num">{label}</th>' for label in ("n", "PASS", "FAIL", "NEEDS_REVIEW", "ERROR", "Resolved")) +
+                 "".join(f"<th>pass@{k}</th>" for k in ks) + '</tr>')
+    for row in summary["models"]:
+        parts.append(f'<tr><td>{esc(row["model"])}</td>' +
+                     "".join(f'<td class="num">{row[key]}</td>' for key in ("n", "pass", "fail", "needs_review", "error", "resolved")) +
+                     "".join(f'<td>{pk(row["pass_at_k"][str(k)])}</td>' for k in ks) + '</tr>')
+    parts.append('</table><h2>Candidates</h2><table><tr><th>Candidate</th><th>Model</th><th>Verdict</th>'
+                 '<th class="num">Weight</th><th>Detail</th></tr>')
+    for entry in summary["candidates"]:
+        if "error" in entry:
+            detail = esc(entry["error"])
+        else:
+            detail = f'<a href="{esc(entry["id"])}/scorecard.html">scorecard</a>'
+            if entry.get("failed_tests"):
+                detail += " &middot; failed: " + ", ".join(f"<code>{esc(test)}</code>" for test in entry["failed_tests"])
+        parts.append(f'<tr><td><code>{esc(entry["id"])}</code></td><td>{esc(entry["model"])}</td>'
+                     f'<td><span class="badge {esc(entry["verdict"])}">{esc(entry["verdict"])}</span></td>'
+                     f'<td class="num">{entry["weight_passing"]}</td><td>{detail}</td></tr>')
+    parts.append('</table>')
+    return score.html_page("K11 pass@k leaderboard", "".join(parts))
+
+
 def parse_ks(text):
     values = sorted({int(part) for part in text.split(",") if part.strip()})
     require(values and all(0 < value <= MAX_CANDIDATES for value in values), "--k must list positive integers")
@@ -162,6 +205,7 @@ def main():
                                  args.output, ks)
         (args.output / "pass-at-k.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         (args.output / "pass-at-k.md").write_text(markdown(summary), encoding="utf-8")
+        (args.output / "pass-at-k.html").write_text(leaderboard_html(summary), encoding="utf-8")
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f"K11 batch scoring failed: {exc}", file=sys.stderr)
         return 2

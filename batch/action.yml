@@ -23,7 +23,7 @@ inputs:
     description: Full reference fix commit SHA.
     required: true
   output:
-    description: Trusted directory for pass-at-k.json, pass-at-k.md and one scorecard folder per candidate.
+    description: Trusted directory for pass-at-k.json, pass-at-k.md, pass-at-k.html and one scorecard folder per candidate.
     required: true
   k:
     description: Comma-separated k values for pass@k.
@@ -35,6 +35,9 @@ outputs:
   summary-md:
     description: Path of pass-at-k.md.
     value: ${{ steps.batch.outputs.summary-md }}
+  summary-html:
+    description: Path of pass-at-k.html, a self-contained HTML leaderboard.
+    value: ${{ steps.batch.outputs.summary-html }}
 runs:
   using: composite
   steps:
@@ -57,4 +60,5 @@ runs:
         report=$(cd -- "$REPORT_PATH" && pwd)
         printf 'summary-json=%s\n' "$report/pass-at-k.json" >> "$GITHUB_OUTPUT"
         printf 'summary-md=%s\n' "$report/pass-at-k.md" >> "$GITHUB_OUTPUT"
+        printf 'summary-html=%s\n' "$report/pass-at-k.html" >> "$GITHUB_OUTPUT"
         cat -- "$report/pass-at-k.md" >> "$GITHUB_STEP_SUMMARY"

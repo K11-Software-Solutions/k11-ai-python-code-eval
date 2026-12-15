@@ -4,7 +4,7 @@ An evidence-based GitHub Action and Python CLI for evaluating AI-generated Pytho
 
 **Start here:** [User manual](docs/user-manual.md) | [GitHub Marketplace](https://github.com/marketplace/actions/k11-ai-python-code-eval)
 
-**Sample reports:** [Passing patch](samples/good/scorecard.md), [regression caught](samples/regression/scorecard.md), [Docker error triaged](samples/environment-error/scorecard.md), [all Markdown and JSON samples](samples/README.md).
+**Sample reports:** [Passing patch](samples/good/scorecard.md) ([HTML](samples/good/scorecard.html)), [regression caught](samples/regression/scorecard.md), [Docker error triaged](samples/environment-error/scorecard.md), [all Markdown and JSON samples](samples/README.md).
 
 ## Five-area rubric
 
@@ -50,7 +50,7 @@ The [demo workflow](.github/workflows/demo.yml) is a complete local-action examp
     output: ${{ runner.temp }}/code-eval-reports
 ```
 
-The CLI accepts the same fields as command-line flags (`--repo`, `--policy`, `--evidence`, `--base`, `--reference`, `--head`, `--output`). Commit inputs must be full SHAs. The baseline must be an ancestor of the candidate and reference. For PRs, choose the benchmark's pinned base or the merge base explicitly; the scorer does not silently change it. By default a non-passing verdict fails the GitHub step. Set `report-only: 'true'` to collect scorecards without gating on a verdict; invalid invocation or policy still errors. The action writes the Markdown scorecard to the job summary and annotates findings on the changed files and lines.
+The CLI accepts the same fields as command-line flags (`--repo`, `--policy`, `--evidence`, `--base`, `--reference`, `--head`, `--output`). Commit inputs must be full SHAs. The baseline must be an ancestor of the candidate and reference. For PRs, choose the benchmark's pinned base or the merge base explicitly; the scorer does not silently change it. By default a non-passing verdict fails the GitHub step. Set `report-only: 'true'` to collect scorecards without gating on a verdict; invalid invocation or policy still errors. The action writes `scorecard.json`, `scorecard.md` and a self-contained `scorecard.html` (no scripts or external assets; open it in a browser or upload it as an artifact), adds the Markdown scorecard to the job summary, and annotates findings on the changed files and lines.
 
 ### Collect evidence
 
@@ -83,7 +83,7 @@ Set `comment: 'true'` to create or update one sticky PR comment with the scoreca
 | `failed-tests` | JSON array of required tests and lost baseline passes that did not pass on the candidate |
 | `findings-count` | Number of file and line findings |
 | `python-status`, `testing-status`, `docker-status`, `benchmark-status`, `git-status` | Status of each area |
-| `scorecard-json`, `scorecard-md` | Paths of the written scorecards |
+| `scorecard-json`, `scorecard-md`, `scorecard-html` | Paths of the written scorecards |
 | `sarif` | Path of the SARIF file, when the `sarif` input is set |
 | `comment-url` | URL of the sticky PR comment, when one was posted |
 
@@ -139,7 +139,7 @@ To compare models, generate several candidate patches per model for the same tas
     k: 1,5,10
 ```
 
-With a manifest, the collector writes `base.*` and `reference.*` once and each candidate's files to `candidates/<id>/candidate.*`. The batch action writes `pass-at-k.json`, a `pass-at-k.md` leaderboard (also added to the job summary) and one scorecard folder per candidate. It reports results and does not gate the job. A candidate with missing or invalid evidence is listed as `ERROR` and counted as incorrect. The CLI equivalent is `python -I batch.py --repo ... --policy ... --evidence ... --candidates ... --base ... --reference ... --output ...`.
+With a manifest, the collector writes `base.*` and `reference.*` once and each candidate's files to `candidates/<id>/candidate.*`. The batch action writes `pass-at-k.json`, a `pass-at-k.md` leaderboard (also added to the job summary), a `pass-at-k.html` leaderboard that links to each candidate's HTML scorecard, and one scorecard folder per candidate. It reports results and does not gate the job. A candidate with missing or invalid evidence is listed as `ERROR` and counted as incorrect. The CLI equivalent is `python -I batch.py --repo ... --policy ... --evidence ... --candidates ... --base ... --reference ... --output ...`.
 
 ### Anti-gaming checks
 
@@ -154,6 +154,21 @@ AI patches sometimes make tests pass without fixing the bug. The scorer compares
 | Candidate changes more than `max_churn_ratio` (default `4`) times the lines of the reference fix in scope | `NEEDS_REVIEW` |
 
 Set `"anti_gaming": "advisory"` in the policy to report signals without changing the verdict, or `"off"` to skip them. Set `"max_churn_ratio": null` to skip the churn check. These are heuristics. A `NEEDS_REVIEW` here asks a person to look at the flagged line.
+
+## Verdict, task validation and repository map
+
+Each scorecard (JSON, Markdown and HTML) opens with a short written verdict that follows a reviewer's template: outcome (`PASS`, `FAIL` or `NEEDS DECISION`), the main reason with evidence, secondary findings, what is not a defect, a recommendation and a confidence statement. The verdict also gets a category:
+
+| Category | When |
+| --- | --- |
+| Implementation defect | Required tests fail on the candidate, a baseline pass is lost, changed code does not compile, protected files change, or product code detects the test environment |
+| Environment issue | The run evidence cannot support a verdict, for example pytest exit 2/4/5, Docker exit 125–127, OOM or a mismatched image. If only the candidate run broke, the verdict says to check whether the patch breaks import or collection |
+| Task or test issue | The task does not validate: target tests do not fail on base, the reference fix does not pass, or the suites differ |
+| Needs a reviewer decision | Tests pass but anti-gaming heuristics flagged a line |
+
+Whether a test is overly strict or a requirement is ambiguous needs the task text, so the scorecard lists those as manual checks rather than guessing. The **Task validation** section shows each benchmark check as `pass`, `fail`, `unverified` or `manual`. The **Repository map** records the candidate snapshot's layout (`src/` or flat), Python and test file counts, `requires-python`, docs, packaging, dependency and lock files, loosely pinned requirements, pytest configuration, every `conftest.py`, CI configuration and container files. The map is descriptive and does not change the verdict.
+
+The Python area also flags new identity comparisons with literals (`x is 'a'`), naive `datetime.now()`/`utcnow()`, broad `except` blocks that return a constant (a common symptom fix), and lambdas in loops that capture the loop variable late, alongside mutable defaults and swallowed exceptions.
 
 ## Evidence contract
 

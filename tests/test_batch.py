@@ -4,7 +4,7 @@ import json
 import subprocess
 import unittest
 
-from batch import EvidenceError, evaluate_batch, markdown, pass_at_k, read_manifest
+from batch import EvidenceError, evaluate_batch, leaderboard_html, markdown, pass_at_k, read_manifest
 
 
 IMAGE = "sha256:" + "1" * 64
@@ -73,6 +73,10 @@ class BatchTests(unittest.TestCase):
         text = markdown(summary)
         self.assertIn("| model-a | 2 | 1 | 1 | 0 | 0 | 1 | 50.0% | 100.0% |", text)
         self.assertIn("Missing regular evidence file", text)
+        page = leaderboard_html(summary)
+        self.assertIn('<a href="a-1/scorecard.html">scorecard</a>', page)
+        self.assertIn("50.0%", page)
+        self.assertNotIn("<script", page)
 
     def test_anti_gaming_counts_against_a_model(self):
         self.add("g-1", "model-g", 'import os\nVALUE = "PYTEST_CURRENT_TEST" in os.environ\n')

@@ -78,6 +78,7 @@ def outputs(report, scorecard_dir):
         "findings-count": str(len(report.get("annotations", []))),
         "scorecard-json": str(scorecard_dir / "scorecard.json"),
         "scorecard-md": str(scorecard_dir / "scorecard.md"),
+        "scorecard-html": str(scorecard_dir / "scorecard.html"),
         **{f"{key}-status": statuses.get(key, "") for key in AREA_IDS},
     }
 
