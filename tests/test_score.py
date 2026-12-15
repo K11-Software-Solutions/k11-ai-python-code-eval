@@ -263,6 +263,64 @@ class ScoreTests(unittest.TestCase):
                          "broad except returns a constant (possible symptom fix)", "lambda in a loop captures the loop variable late"):
             self.assertIn(expected, labels)
 
+    def write_extra(self, stem, commit, code, target, kept, **meta):
+        self.write_run(stem, commit, code, target, kept, **meta)
+
+    def test_flaky_required_test_needs_review(self):
+        self.write_extra("candidate.rerun-2", self.head, 1, '', '<failure/>', run=2)
+        self.write_extra("candidate.rerun-3", self.head, 0, '', '', run=3)
+        report = self.report()
+        self.assertEqual(report["areas"][1]["status"], "NEEDS_REVIEW")
+        self.assertIn(f"Non-deterministic on candidate: {KEPT} failed 1 of 3 runs.", report["areas"][1]["notes"])
+        self.assertEqual(report["verdict_summary"]["category"], "needs_decision")
+        self.write_extra("candidate.rerun-2", self.head, 0, '', '', run=2)
+        report = self.report()
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertIn("candidate: same outcome for every test across 3 runs.", report["areas"][1]["notes"])
+
+    def test_flaky_baseline_fails_task_validation(self):
+        self.write_extra("base.rerun-2", self.base, 0, '', '')
+        self.write_extra("reference.rerun-2", self.reference, 0, '', '')
+        report = self.report()
+        check = next(item for item in report["task_validation"] if "rerun" in item["check"])
+        self.assertEqual(check["status"], "fail")
+        self.assertEqual(report["verdict_summary"]["category"], "task_issue")
+
+    def test_order_dependence_is_reported(self):
+        self.write_extra("candidate.reverse", self.head, 1, '', '<failure/>', order="reverse")
+        self.write_extra("candidate.isolated-1", self.head, 0, '', '', selected=TARGET)
+        report = self.report()
+        self.assertEqual(report["areas"][1]["status"], "NEEDS_REVIEW")
+        self.assertIn(f"Order-dependent: {KEPT} is pass in the full suite but failure when reversed order.",
+                      report["areas"][1]["notes"])
+        self.write_extra("candidate.reverse", self.head, 0, '', '', order="reverse")
+        notes = self.report()["areas"][1]["notes"]
+        self.assertIn("Order checks: same outcomes in reversed order and when required tests run alone.", notes)
+
+    def write_static(self, phase, commit, tool, findings, **extra):
+        data = {"tool": tool, "commit": commit, "available": True, "exit_code": 0, "findings": findings, **extra}
+        (self.root / f"{phase}.{tool}.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_new_static_errors_fail_unless_advisory(self):
+        old = {"path": "model.py", "line": 1, "code": "F401", "message": "unused import"}
+        new = {"path": "model.py", "line": 3, "code": "return-value", "message": "Incompatible return value"}
+        self.write_static("base", self.base, "ruff", [old])
+        self.write_static("candidate", self.head, "ruff", [old])
+        self.write_static("base", self.base, "mypy", [])
+        self.write_static("candidate", self.head, "mypy", [new])
+        report = self.report()
+        self.assertEqual(report["areas"][0]["status"], "FAIL")
+        self.assertIn("mypy: 1 new error(s) in changed files under the repository's configuration.", report["areas"][0]["notes"])
+        self.assertIn("ruff: 0 new error(s) in changed files under the repository's configuration.", report["areas"][0]["notes"])
+        self.assertEqual(report["verdict_summary"]["category"], "implementation_defect")
+        self.assertIn("lint or type error", report["verdict_summary"]["reason"])
+        self.assertTrue(any(a["rule"] == "static-check" and a["line"] == 3 for a in report["annotations"]))
+        self.write_policy(static_checks="advisory")
+        self.assertEqual(self.report()["verdict"], "PASS")
+        self.write_static("candidate", self.head, "mypy", [], available=False)
+        self.write_policy()
+        self.assertIn("mypy: not installed in the test image; skipped.", self.report()["areas"][0]["notes"])
+
     def test_invalid_anti_gaming_mode_is_rejected(self):
         self.write_policy(anti_gaming="sometimes")
         with self.assertRaisesRegex(EvidenceError, "anti_gaming"):

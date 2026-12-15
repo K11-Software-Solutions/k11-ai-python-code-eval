@@ -65,47 +65,136 @@ def mount(source, target):
     return ["--mount", f"type=bind,source={text},target={target},readonly"]
 
 
+PLUGIN_DIR = Path(__file__).resolve().parent / "pytest_plugin"
+NOT_INSTALLED = 99
+STATIC_SCRIPTS = {
+    "ruff": ('cd /case && python -m ruff --version >/dev/null 2>&1 || exit 99; '
+             'python -m ruff check --no-cache --output-format=json --exit-zero "$@"'),
+    "mypy": ('cd /case && python -m mypy --version >/dev/null 2>&1 || exit 99; '
+             'python -m mypy --no-incremental --cache-dir=/tmp/k11-mypy --show-error-codes --no-error-summary '
+             '--no-color-output --no-pretty "$@"; status=$?; if [ "$status" -le 1 ]; then exit 0; fi; exit "$status"'),
+}
+MYPY_LINE = re.compile(r"^(?P<path>[^:\n]+\.pyi?):(?P<line>\d+)(?::\d+)?: error: (?P<message>.*?)(?:  \[(?P<code>[a-z0-9-]+)\])?$")
+
+
 def docker_command(name, image, case_dir, suite_dir=None, pytest_args=("/suite",), env=None,
-                   memory="512m", pids=128, cpus="1", suite_name="k11"):
+                   memory="512m", pids=128, cpus="1", suite_name="k11", plugin=False, script=SCRIPT):
     environment = {"PYTHONPATH": "/case", "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
     command = ["docker", "run", "--name", name, "--network", "none", "--read-only", "--cap-drop", "ALL",
                "--security-opt", "no-new-privileges", "--memory", memory, "--memory-swap", memory,
                "--pids-limit", str(pids), "--cpus", str(cpus), "--tmpfs", "/tmp", *mount(case_dir, "/case")]
     if suite_dir:
         command += mount(suite_dir, "/suite")
+    if plugin:
+        command += mount(PLUGIN_DIR, "/k11")
+        environment["PYTHONPATH"] = f"{environment.get('PYTHONPATH', '')}:/k11".lstrip(":")
+        pytest_args = ["-p", "k11_order", *pytest_args]
     for key, value in {**environment, "K11_SUITE_NAME": suite_name}.items():
         command += ["--env", f"{key}={value}"]
-    return [*command, image, "sh", "-c", SCRIPT, "k11", *pytest_args]
+    return [*command, image, "sh", "-c", script, "k11", *pytest_args]
+
+
+def run_container(command, name, timeout, label):
+    """Run one container to completion and return (exit code, stdout, stderr, docker inspect details)."""
+    try:
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=timeout)
+            code, stdout, stderr = result.returncode, result.stdout, result.stderr
+        except subprocess.TimeoutExpired as exc:
+            code, stdout = TIMEOUT_EXIT, b""
+            stderr = (exc.stderr or b"") + f"\nk11 collector: timed out after {timeout}s\n".encode()
+        inspect = subprocess.run(["docker", "inspect", name], capture_output=True, text=True, timeout=30)
+        if inspect.returncode != 0:
+            raise CollectError(f"{label}: container did not start: {stderr.decode('utf-8', 'replace')[-500:]}")
+        return code, stdout, stderr, json.loads(inspect.stdout)[0]
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30, check=False)
+
+
+def write_run(evidence, stem, sha, code, stdout, stderr, details, **extra):
+    record = {"commit": sha, "image": details["Image"], "network": details["HostConfig"]["NetworkMode"],
+              "exit_code": code, "oom_killed": details["State"]["OOMKilled"], **extra}
+    (evidence / f"{stem}.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    (evidence / f"{stem}.xml").write_bytes(stdout)
+    (evidence / f"{stem}.log").write_bytes(stderr)
+    return record
+
+
+def normalize_static(tool, stdout, case_prefix="/case/"):
+    """Turn ruff JSON or mypy text output into [{path, line, code, message}]."""
+    findings = []
+    if tool == "ruff":
+        for item in json.loads(stdout.decode("utf-8") or "[]"):
+            path = str(item.get("filename", ""))
+            findings.append({"path": path[len(case_prefix):] if path.startswith(case_prefix) else path,
+                             "line": int((item.get("location") or {}).get("row") or 0),
+                             "code": str(item.get("code") or "syntax"), "message": str(item.get("message", ""))})
+    else:
+        for line in stdout.decode("utf-8", "replace").splitlines():
+            match = MYPY_LINE.match(line.strip())
+            if match:
+                findings.append({"path": match["path"], "line": int(match["line"]),
+                                 "code": match["code"] or "error", "message": match["message"]})
+    return findings
 
 
 def capture(repo, image, evidence, phase, sha, suite_dir=None, pytest_args=("/suite",), env=None,
-            memory="512m", pids=128, cpus="1", timeout=300, suite_name="k11"):
-    """Run one phase and write {phase}.json, {phase}.xml and {phase}.log into the evidence directory."""
-    name = f"k11-code-eval-{uuid4().hex}"
+            memory="512m", pids=128, cpus="1", timeout=300, suite_name="k11", repeat=1, order_tests=None,
+            static_paths=None):
+    """Run one phase and write {phase}.json/.xml/.log plus any reruns, order checks and static checks.
+
+    repeat > 1 adds {phase}.rerun-N.*; order_tests (candidate only) adds candidate.reverse.* and
+    candidate.isolated-N.* runs; static_paths adds {phase}.ruff.json and {phase}.mypy.json.
+    """
     evidence.mkdir(parents=True, exist_ok=True)
+    settings = dict(memory=memory, pids=pids, cpus=cpus, suite_name=suite_name)
     with TemporaryDirectory(prefix=f"k11-{phase}-") as temp:
         Path(temp).chmod(0o755)  # the test image may run as an unprivileged user
         case_dir = export_snapshot(repo, sha, Path(temp) / "case")
-        command = docker_command(name, image, case_dir, suite_dir, pytest_args, env, memory, pids, cpus, suite_name)
-        try:
-            try:
-                result = subprocess.run(command, capture_output=True, timeout=timeout)
-                code, stdout, stderr = result.returncode, result.stdout, result.stderr
-            except subprocess.TimeoutExpired as exc:
-                code, stdout = TIMEOUT_EXIT, b""
-                stderr = (exc.stderr or b"") + f"\nk11 collector: timed out after {timeout}s\n".encode()
-            inspect = subprocess.run(["docker", "inspect", name], capture_output=True, text=True, timeout=30)
-            if inspect.returncode != 0:
-                raise CollectError(f"{phase}: container did not start: {stderr.decode('utf-8', 'replace')[-500:]}")
-            details = json.loads(inspect.stdout)[0]
-        finally:
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30, check=False)
-    record = {"commit": sha, "image": details["Image"], "network": details["HostConfig"]["NetworkMode"],
-              "exit_code": code, "oom_killed": details["State"]["OOMKilled"]}
-    (evidence / f"{phase}.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    (evidence / f"{phase}.xml").write_bytes(stdout)
-    (evidence / f"{phase}.log").write_bytes(stderr)
+
+        def run_tests(stem, run_env=None, plugin=False, **extra):
+            name = f"k11-code-eval-{uuid4().hex}"
+            command = docker_command(name, image, case_dir, suite_dir, list(pytest_args), {**(env or {}), **(run_env or {})},
+                                     plugin=plugin, **settings)
+            return write_run(evidence, stem, sha, *run_container(command, name, timeout, stem), **extra)
+
+        record = run_tests(phase)
+        for number in range(2, repeat + 1):
+            run_tests(f"{phase}.rerun-{number}", run=number)
+        if order_tests and phase == "candidate":
+            run_tests(f"{phase}.reverse", {"K11_ORDER": "reverse"}, plugin=True, order="reverse")
+            for number, test in enumerate(order_tests, 1):
+                run_tests(f"{phase}.isolated-{number}", {"K11_SELECT": test}, plugin=True, selected=test)
+        if static_paths is not None:
+            present = [path for path in static_paths if (case_dir / path).is_file()]
+            for tool, script in STATIC_SCRIPTS.items():
+                result = {"tool": tool, "commit": sha, "available": True, "exit_code": 0, "paths": present, "findings": []}
+                if present:
+                    name = f"k11-code-eval-{uuid4().hex}"
+                    command = docker_command(name, image, case_dir, None, present, env, script=script, **settings)
+                    code, stdout, stderr, _ = run_container(command, name, timeout, f"{phase}.{tool}")
+                    (evidence / f"{phase}.{tool}.log").write_bytes(stderr)
+                    result.update(exit_code=code, available=code != NOT_INSTALLED)
+                    if code == 0:
+                        try:
+                            result["findings"] = normalize_static(tool, stdout)
+                        except (ValueError, TypeError, AttributeError) as exc:
+                            result.update(exit_code=-1, error=f"could not parse {tool} output: {exc}")
+                (evidence / f"{phase}.{tool}.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     return record
+
+
+def required_tests(policy_path, limit):
+    policy = json.loads(Path(policy_path).read_text(encoding="utf-8"))
+    tests = [*policy.get("fail_to_pass", []), *policy.get("pass_to_pass", [])]
+    if not all(isinstance(test, str) and "::" in test for test in tests):
+        raise CollectError("Policy test IDs must be classname::name strings")
+    return tests[:limit]
+
+
+def changed_python(repo, base, head):
+    out = run("git", "-C", str(repo), "diff", "--name-only", "--no-renames", "-z", base, head, timeout=60).stdout
+    return sorted(path for path in out.decode("utf-8").split("\0") if path.endswith(".py"))
 
 
 def load_manifest(path):
@@ -143,7 +232,14 @@ def main():
     parser.add_argument("--memory", default="512m")
     parser.add_argument("--pids-limit", type=int, default=128)
     parser.add_argument("--cpus", default="1")
-    parser.add_argument("--timeout", type=int, default=300, help="Seconds per phase before the container is killed.")
+    parser.add_argument("--timeout", type=int, default=300, help="Seconds per run before the container is killed.")
+    parser.add_argument("--repeat", type=int, default=1, help="Run each phase this many times to detect flaky tests.")
+    parser.add_argument("--order-checks", action="store_true",
+                        help="Also run the candidate suite in reverse order and each required test alone (needs --policy).")
+    parser.add_argument("--policy", type=Path, help="Benchmark policy; required tests are the ones run alone.")
+    parser.add_argument("--isolate-limit", type=int, default=20, help="Most required tests to run alone.")
+    parser.add_argument("--static-checks", action="store_true",
+                        help="Run ruff and mypy from the image on changed Python files for base and candidate.")
     args = parser.parse_args()
     try:
         evidence = args.evidence.resolve()
@@ -152,17 +248,24 @@ def main():
             raise CollectError("--evidence must be new or empty so earlier evidence is never mixed in")
         if args.suite is not None and not args.suite.is_dir():
             raise CollectError("--suite must be a directory")
+        if not 1 <= args.repeat <= 50:
+            raise CollectError("--repeat must be between 1 and 50")
+        if args.order_checks and not args.policy:
+            raise CollectError("--order-checks needs --policy to know which tests to run alone")
         image = resolve_image(args.image)
         options = {"suite_dir": args.suite, "pytest_args": shlex.split(args.pytest_args), "env": parse_env(args.env),
-                   "memory": args.memory, "pids": args.pids_limit, "cpus": args.cpus, "timeout": args.timeout}
-        jobs = [(evidence, "base", args.base), (evidence, "reference", args.reference)]
-        if args.candidates:
-            jobs += [(evidence / "candidates" / item["id"], "candidate", item["head"])
-                     for item in load_manifest(args.candidates)]
-        else:
-            jobs.append((evidence, "candidate", args.head))
-        for directory, phase, sha in jobs:
-            record = capture(args.repo, image, directory, phase, sha, **options)
+                   "memory": args.memory, "pids": args.pids_limit, "cpus": args.cpus, "timeout": args.timeout,
+                   "repeat": args.repeat}
+        order_tests = required_tests(args.policy, args.isolate_limit) if args.order_checks else None
+        heads = ([(evidence / "candidates" / item["id"], item["head"]) for item in load_manifest(args.candidates)]
+                 if args.candidates else [(evidence, args.head)])
+        jobs = [(evidence, "base", args.base, heads[0][1]), (evidence, "reference", args.reference, None)]
+        jobs += [(directory, "candidate", sha, sha) for directory, sha in heads]
+        for directory, phase, sha, static_head in jobs:
+            static = changed_python(args.repo, args.base, static_head) if args.static_checks and static_head else None
+            if phase == "base" and static is not None and args.candidates:
+                static = sorted({path for _, head in heads for path in changed_python(args.repo, args.base, head)})
+            record = capture(args.repo, image, directory, phase, sha, order_tests=order_tests, static_paths=static, **options)
             print(f"{directory.relative_to(evidence) / phase}: exit {record['exit_code']}", file=sys.stderr)
     except (CollectError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
         detail = exc.stderr.decode("utf-8", "replace").strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else ""

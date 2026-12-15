@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 import subprocess
 import unittest
 
-from collect import CollectError, docker_command, export_snapshot, parse_env
+from collect import CollectError, docker_command, export_snapshot, normalize_static, parse_env
 
 
 class CollectTests(unittest.TestCase):
@@ -40,6 +40,43 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(parse_env(["A=1", "B=x=y"]), {"A": "1", "B": "x=y"})
         with self.assertRaises(CollectError):
             parse_env(["bad name=1"])
+
+    def test_plugin_mount_and_static_output_parsing(self):
+        command = docker_command("n", "img", "/tmp/case", plugin=True, env={"PYTHONPATH": "/x"})
+        self.assertIn("PYTHONPATH=/x:/k11", command)
+        self.assertEqual(command[-3:], ["-p", "k11_order", "/suite"])
+        ruff = b'[{"filename": "/case/pkg/m.py", "location": {"row": 4, "column": 1}, "code": "F401", "message": "unused"}]'
+        self.assertEqual(normalize_static("ruff", ruff), [{"path": "pkg/m.py", "line": 4, "code": "F401", "message": "unused"}])
+        mypy = b'pkg/m.py:3: error: Incompatible return value type (got "int", expected "str")  [return-value]\nnote line\n'
+        self.assertEqual(normalize_static("mypy", mypy), [{"path": "pkg/m.py", "line": 3, "code": "return-value",
+                                                           "message": 'Incompatible return value type (got "int", expected "str")'}])
+
+    def test_plugin_ids_match_pytest_junit_ids(self):
+        try:
+            import pytest  # noqa: F401
+        except ImportError:
+            self.skipTest("pytest is not installed")
+        import os, sys
+        from score import parse_junit
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "test_x.py").write_text(
+                "import pytest\nclass TestA:\n    def test_m(self):\n        pass\n"
+                "@pytest.mark.parametrize('v', [1, 'a b'])\ndef test_p(v):\n    pass\ndef test_plain():\n    pass\n",
+                encoding="utf-8")
+            plugin = str(Path(__file__).resolve().parents[1] / "pytest_plugin")
+            env = {**os.environ, "PYTHONPATH": plugin, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+            subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml", str(root / "all.xml"), "pkg"],
+                           cwd=root, env=env, capture_output=True, check=True)
+            ids = sorted(parse_junit(root / "all.xml"))
+            self.assertEqual(len(ids), 4)
+            for test in ids:
+                run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "k11_order",
+                                      "--junitxml", str(root / "one.xml"), "pkg"], cwd=root,
+                                     env={**env, "K11_SELECT": test}, capture_output=True)
+                self.assertEqual(run.returncode, 0, run.stdout)
+                self.assertEqual(list(parse_junit(root / "one.xml")), [test])
 
 
 if __name__ == "__main__":

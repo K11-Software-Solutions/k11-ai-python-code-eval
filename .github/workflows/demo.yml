@@ -14,7 +14,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s tests -v
+      - name: Unit tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pytest==8.4.2
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -v
       - name: Run Docker benchmark
         id: benchmark
         env:
@@ -84,6 +88,48 @@ jobs:
           WEIGHT: ${{ steps.collected.outputs.weight-passing }}
           HTML: ${{ steps.collected.outputs.scorecard-html }}
         run: test "$VERDICT" = PASS && test "$WEIGHT" = 100 && grep -q 'badge PASS' "$HTML"
+      - name: Collect with reruns, order checks and static checks
+        uses: ./collect
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          image: ${{ steps.image.outputs.id }}
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          head: ${{ steps.benchmark.outputs.good }}
+          evidence: ${{ runner.temp }}/k11-demo/deep-evidence
+          pytest-args: /suite/test_units.py
+          memory: 256m
+          timeout: '60'
+          repeat: '3'
+          order-checks: 'true'
+          policy: demo/policy.json
+          static-checks: 'true'
+      - uses: ./
+        id: deep
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          policy: demo/policy.json
+          evidence: ${{ runner.temp }}/k11-demo/deep-evidence
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          head: ${{ steps.benchmark.outputs.good }}
+          output: ${{ runner.temp }}/k11-demo/action-deep
+      - name: Check reruns, order checks and static checks
+        env:
+          VERDICT: ${{ steps.deep.outputs.verdict }}
+          SCORECARD: ${{ steps.deep.outputs.scorecard-json }}
+        run: |
+          test "$VERDICT" = PASS
+          python3 -I -c '
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          notes = {a["id"]: " ".join(a["notes"]) for a in report["areas"]}
+          assert "same outcome for every test across 3 runs" in notes["testing"], notes["testing"]
+          assert "Order checks: same outcomes" in notes["testing"], notes["testing"]
+          assert "ruff: 0 new error(s)" in notes["python"] and "mypy: 0 new error(s)" in notes["python"], notes["python"]
+          checks = {c["check"]: c["status"] for c in report["task_validation"]}
+          assert any("rerun" in k and v == "pass" for k, v in checks.items()), checks
+          ' "$SCORECARD"
       - name: Write candidates manifest
         env:
           GOOD: ${{ steps.benchmark.outputs.good }}

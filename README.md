@@ -69,7 +69,7 @@ The companion `collect` action produces the six evidence files for you. It expor
     evidence: ${{ runner.temp }}/trusted/evidence
 ```
 
-The CLI equivalent is `python -I collect.py --repo ... --image ... --base ... --reference ... --head ... --evidence ...`. Other inputs: `env` (one `NAME=value` per line), `memory` (`512m`), `pids-limit` (`128`), `cpus` (`1`) and `timeout` (`300` seconds per phase). The collector runs candidate code, so use it only in an ephemeral job without secrets, as described under [Trust boundary](#trust-boundary).
+The CLI equivalent is `python -I collect.py --repo ... --image ... --base ... --reference ... --head ... --evidence ...`. Other inputs: `repeat`, `order-checks`, `policy`, `isolate-limit` and `static-checks` (see [Flaky tests, test order and static checks](#flaky-tests-test-order-and-static-checks)), `env` (one `NAME=value` per line), `memory` (`512m`), `pids-limit` (`128`), `cpus` (`1`) and `timeout` (`300` seconds per phase). The collector runs candidate code, so use it only in an ephemeral job without secrets, as described under [Trust boundary](#trust-boundary).
 
 ### PR comment, annotations and outputs
 
@@ -104,7 +104,7 @@ Set `sarif` to a path to also write the findings as SARIF 2.1.0, then upload it 
     category: k11-ai-python-code-eval
 ```
 
-Rules are `k11/python-compile`, `k11/python-quality`, `k11/anti-gaming` and `k11/git-scope`. File paths are relative to the benchmark repository root, so check out that repository at the workspace root if you want alerts linked to source.
+Rules are `k11/python-compile`, `k11/python-quality`, `k11/anti-gaming`, `k11/static-check` and `k11/git-scope`. File paths are relative to the benchmark repository root, so check out that repository at the workspace root if you want alerts linked to source.
 
 ### Score many candidates (pass@k)
 
@@ -155,6 +155,18 @@ AI patches sometimes make tests pass without fixing the bug. The scorer compares
 
 Set `"anti_gaming": "advisory"` in the policy to report signals without changing the verdict, or `"off"` to skip them. Set `"max_churn_ratio": null` to skip the churn check. These are heuristics. A `NEEDS_REVIEW` here asks a person to look at the flagged line.
 
+## Flaky tests, test order and static checks
+
+These three checks are optional collector modes. The scorer picks up their evidence automatically when it is present.
+
+| Collector input | What it runs | How it affects the scorecard |
+| --- | --- | --- |
+| `repeat: '5'` | Every phase 5 times (`{phase}.rerun-N.*`) | A test whose outcome changes is reported as "non-deterministic; failed X of N runs". A required test that is flaky on the candidate makes the testing area `NEEDS_REVIEW`. A required test that is flaky on base or reference fails task validation |
+| `order-checks: 'true'` with `policy` | The candidate suite in reverse order, and each required test alone (up to `isolate-limit`, default 20) | A test that passes in the suite but fails in reverse order or alone, or the other way round, is reported as order-dependent. For a required test this is `NEEDS_REVIEW` |
+| `static-checks: 'true'` | `ruff check` and `mypy` from the test image, on changed Python files, for base and candidate, using the repository's own configuration | Errors that are new on the candidate fail the Python area and are annotated on their lines. Set `"static_checks": "advisory"` in the policy to report without failing, or `"off"` to ignore the evidence. A tool missing from the image is noted and skipped |
+
+Order checks use a small trusted pytest plugin (`pytest_plugin/k11_order.py`) that the collector mounts read-only. It reverses the collected items or selects one test by its JUnit ID. Install `ruff` and `mypy` in the test image to enable static checks. The demo image pins both.
+
 ## Verdict, task validation and repository map
 
 Each scorecard (JSON, Markdown and HTML) opens with a short written verdict that follows a reviewer's template: outcome (`PASS`, `FAIL` or `NEEDS DECISION`), the main reason with evidence, secondary findings, what is not a defect, a recommendation and a confidence statement. The verdict also gets a category:
@@ -172,7 +184,7 @@ The Python area also flags new identity comparisons with literals (`x is 'a'`), 
 
 ## Evidence contract
 
-Use [the example policy](demo/policy.json) as a starting point. Optional `anti_gaming` (`enforce`, `advisory` or `off`) and `max_churn_ratio` keys control the anti-gaming checks. `fail_to_pass` and `pass_to_pass` must be nonempty, disjoint lists of `classname::name` identifiers from pytest JUnit XML. `allow_changes` lists case-sensitive patterns over full Git paths; `protect` adds patterns to the built-in test, workflow, harness and dependency guards. For a benchmark, keep the policy and test suite on the trusted side, outside the candidate's control.
+Use [the example policy](demo/policy.json) as a starting point. Optional `anti_gaming` (`enforce`, `advisory` or `off`) and `max_churn_ratio` keys control the anti-gaming checks, and `static_checks` (`enforce`, `advisory` or `off`) controls new ruff and mypy errors. `fail_to_pass` and `pass_to_pass` must be nonempty, disjoint lists of `classname::name` identifiers from pytest JUnit XML. `allow_changes` lists case-sensitive patterns over full Git paths; `protect` adds patterns to the built-in test, workflow, harness and dependency guards. For a benchmark, keep the policy and test suite on the trusted side, outside the candidate's control.
 
 Supply `{base,reference,candidate}.xml` and matching `.json` files, for example with the [collector](#collect-evidence). Each JSON file contains `commit` (full SHA), `image` (immutable Docker `sha256:` ID), `network` (`none`), `exit_code` (Docker run/pytest exit), and `oom_killed` (boolean). All three runs must use the same suite and image. The scorer verifies that assertion outcomes agree with the exit status. It does not independently attest image provenance or that the artifact producer told the truth. The demo producer is deliberately limited to bundled synthetic code; it is not a generic sandbox for untrusted patches.
 
