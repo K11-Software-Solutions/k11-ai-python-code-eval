@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "fail_to_pass": ["test_units::test_fractional_minutes"],
+  "pass_to_pass": ["test_units::test_whole_minutes", "test_units::test_zero_minutes", "test_units::test_negative_minutes"],
+  "allow_changes": ["units.py"],
+  "protect": ["test_units.py"]
+}

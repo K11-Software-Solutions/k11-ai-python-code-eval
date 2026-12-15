@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "weight_passing": 100,
+  "commits": {
+    "base": "b9f3039545226a21debe44434f3250d70696b2e6",
+    "reference": "e9c50e40c32d7b8730d6e4989854fa4a1849a88a",
+    "candidate": "c55087feece8cc4ce7812f79166fccb806f74949"
+  },
+  "changed_paths": [
+    "units.py"
+  ],
+  "test_comparisons": [
+    {
+      "id": "test_units::test_fractional_minutes",
+      "group": "FAIL_TO_PASS",
+      "base": "failure",
+      "reference": "pass",
+      "candidate": "pass"
+    },
+    {
+      "id": "test_units::test_negative_minutes",
+      "group": "PASS_TO_PASS",
+      "base": "pass",
+      "reference": "pass",
+      "candidate": "pass"
+    },
+    {
+      "id": "test_units::test_whole_minutes",
+      "group": "PASS_TO_PASS",
+      "base": "pass",
+      "reference": "pass",
+      "candidate": "pass"
+    },
+    {
+      "id": "test_units::test_zero_minutes",
+      "group": "PASS_TO_PASS",
+      "base": "pass",
+      "reference": "pass",
+      "candidate": "pass"
+    }
+  ],
+  "areas": [
+    {
+      "id": "python",
+      "name": "Python engineering and repo comprehension",
+      "weight": 25,
+      "status": "PASS",
+      "notes": [
+        "Repo map: no common configuration files found. Layout: flat or custom.",
+        "Compiled 1/1 changed Python files without importing them."
+      ]
+    },
+    {
+      "id": "testing",
+      "name": "Unit testing, reproduction and debugging",
+      "weight": 25,
+      "status": "PASS",
+      "notes": [
+        "base: exit 1, 4 test(s)",
+        "reference: exit 0, 4 test(s)",
+        "candidate: exit 0, 4 test(s)",
+        "Same JUnit test inventory on base, reference and candidate."
+      ]
+    },
+    {
+      "id": "docker",
+      "name": "Docker test environment",
+      "weight": 20,
+      "status": "PASS",
+      "notes": [
+        "Same recorded image across all runs: sha256:3c28500b247d930124aaeea3cf42f42890ef77cd24a02ef7cdbe7848826bcf8f",
+        "All runs recorded network=none and no OOM kill."
+      ]
+    },
+    {
+      "id": "benchmark",
+      "name": "AI-generated patch and benchmark correctness",
+      "weight": 15,
+      "status": "PASS",
+      "notes": [
+        "1 FAIL_TO_PASS and 3 PASS_TO_PASS cases passed; no baseline pass was lost."
+      ]
+    },
+    {
+      "id": "git",
+      "name": "Git scope and evidence-based judgment",
+      "weight": 15,
+      "status": "PASS",
+      "notes": [
+        "1 changed paths; evaluated against the supplied scope."
+      ]
+    }
+  ],
+  "manual_review": "Check task ambiguity, test fairness, hard-coding and whether the patch fixes the root cause. Status is not independent attestation of the supplied artifacts."
+}
