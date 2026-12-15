@@ -1,4 +1,4 @@
-"""Publish a K11 scorecard to GitHub: step outputs, line annotations and an optional sticky PR comment."""
+"""Publish a K11 scorecard to GitHub: step outputs, line annotations, SARIF and an optional sticky PR comment."""
 
 import argparse
 import json
@@ -12,6 +12,13 @@ import urllib.request
 
 AREA_IDS = ("python", "testing", "docker", "benchmark", "git")
 COMMENT_LIMIT = 60_000
+SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+RULES = {
+    "python-compile": ("Changed Python source does not compile", "error"),
+    "python-quality": ("New Python code-quality finding", "warning"),
+    "anti-gaming": ("Possible test gaming by the patch", "warning"),
+    "git-scope": ("Protected or out-of-scope file changed", "error"),
+}
 
 
 def escape_data(value):
@@ -31,6 +38,35 @@ def annotation_commands(report):
             props.append(f"line={item['line']}")
         props.append(f"title={escape_property(item.get('title', 'K11 AI Python Code Eval'))}")
         yield f"::{level} {','.join(props)}::{escape_data(item.get('message', ''))}"
+
+
+def sarif(report, version="0"):
+    """Build a SARIF 2.1.0 log so findings can be uploaded to GitHub code scanning."""
+    rules = [{"id": f"k11/{rule}", "name": rule.replace("-", " ").title().replace(" ", ""),
+              "shortDescription": {"text": text}, "defaultConfiguration": {"level": level},
+              "helpUri": "https://github.com/K11-Software-Solutions/k11-ai-python-code-eval#readme"}
+             for rule, (text, level) in RULES.items()]
+    results = []
+    for item in report.get("annotations", []):
+        rule = item.get("rule") if item.get("rule") in RULES else "python-quality"
+        region = {"startLine": item["line"]} if isinstance(item.get("line"), int) and item["line"] > 0 else {"startLine": 1}
+        results.append({
+            "ruleId": f"k11/{rule}", "ruleIndex": list(RULES).index(rule),
+            "level": "error" if item.get("level") == "error" else "warning",
+            "message": {"text": item.get("message", "")},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": item.get("path", ""), "uriBaseId": "%SRCROOT%"},
+                                                "region": region}}],
+            "partialFingerprints": {"k11/v1": f"{rule}:{item.get('path', '')}:{item.get('message', '')}"},
+        })
+    commits = report.get("commits", {})
+    return {"$schema": SARIF_SCHEMA, "version": "2.1.0", "runs": [{
+        "tool": {"driver": {"name": "K11 AI Python Code Eval", "semanticVersion": version,
+                            "informationUri": "https://github.com/K11-Software-Solutions/k11-ai-python-code-eval",
+                            "rules": rules}},
+        "automationDetails": {"id": f"k11-ai-python-code-eval/{commits.get('candidate', 'unknown')}"},
+        "properties": {"verdict": report.get("verdict"), "weightPassing": report.get("weight_passing")},
+        "results": results,
+    }]}
 
 
 def outputs(report, scorecard_dir):
@@ -107,9 +143,14 @@ def main():
     parser.add_argument("--comment", action="store_true")
     parser.add_argument("--comment-key", default="default")
     parser.add_argument("--pr-number", default="")
+    parser.add_argument("--sarif", type=Path, help="Write a SARIF 2.1.0 file of the findings to this path.")
     args = parser.parse_args()
     report = json.loads((args.scorecard / "scorecard.json").read_text(encoding="utf-8"))
     values = outputs(report, args.scorecard.resolve())
+    if args.sarif:
+        args.sarif.parent.mkdir(parents=True, exist_ok=True)
+        args.sarif.write_text(json.dumps(sarif(report), indent=2) + "\n", encoding="utf-8")
+        values["sarif"] = str(args.sarif.resolve())
     if os.environ.get("GITHUB_OUTPUT"):
         write_outputs(values, os.environ["GITHUB_OUTPUT"])
     if args.annotations:

@@ -6,6 +6,7 @@ read-only, resource-limited container. The six evidence files it writes are the 
 """
 
 import argparse
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -107,6 +108,14 @@ def capture(repo, image, evidence, phase, sha, suite_dir=None, pytest_args=("/su
     return record
 
 
+def load_manifest(path):
+    """Validate a candidates manifest with batch.py's rules."""
+    spec = importlib.util.spec_from_file_location("k11_batch", Path(__file__).resolve().parent / "batch.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.read_manifest(path)
+
+
 def parse_env(values):
     env = {}
     for value in values:
@@ -121,8 +130,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", type=Path, required=True, help="Git repository holding all three commits.")
     parser.add_argument("--image", required=True, help="Trusted test image tag or ID; resolved to its sha256 ID.")
-    for phase in ("base", "reference", "head"):
-        parser.add_argument(f"--{phase}", required=True, help=f"Full {phase} commit SHA.")
+    parser.add_argument("--base", required=True, help="Full base commit SHA.")
+    parser.add_argument("--reference", required=True, help="Full reference commit SHA.")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--head", help="Full candidate commit SHA.")
+    target.add_argument("--candidates", type=Path,
+                        help="Candidates manifest for batch.py; evidence goes to candidates/<id>/candidate.*")
     parser.add_argument("--evidence", type=Path, required=True, help="New or empty directory for the evidence.")
     parser.add_argument("--suite", type=Path, help="Trusted test directory, mounted read-only at /suite.")
     parser.add_argument("--pytest-args", default="/suite", help="Arguments passed to pytest (shell-style quoting).")
@@ -142,9 +155,15 @@ def main():
         image = resolve_image(args.image)
         options = {"suite_dir": args.suite, "pytest_args": shlex.split(args.pytest_args), "env": parse_env(args.env),
                    "memory": args.memory, "pids": args.pids_limit, "cpus": args.cpus, "timeout": args.timeout}
-        for phase, sha in zip(PHASES, (args.base, args.reference, args.head)):
-            record = capture(args.repo, image, evidence, phase, sha, **options)
-            print(f"{phase}: exit {record['exit_code']}", file=sys.stderr)
+        jobs = [(evidence, "base", args.base), (evidence, "reference", args.reference)]
+        if args.candidates:
+            jobs += [(evidence / "candidates" / item["id"], "candidate", item["head"])
+                     for item in load_manifest(args.candidates)]
+        else:
+            jobs.append((evidence, "candidate", args.head))
+        for directory, phase, sha in jobs:
+            record = capture(args.repo, image, directory, phase, sha, **options)
+            print(f"{directory.relative_to(evidence) / phase}: exit {record['exit_code']}", file=sys.stderr)
     except (CollectError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
         detail = exc.stderr.decode("utf-8", "replace").strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else ""
         print(f"K11 evidence collector failed: {exc} {detail}".strip(), file=sys.stderr)

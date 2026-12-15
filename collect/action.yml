@@ -17,8 +17,11 @@ inputs:
     description: Full reference fix commit SHA.
     required: true
   head:
-    description: Full candidate commit SHA.
-    required: true
+    description: Full candidate commit SHA. Leave empty when using candidates.
+    default: ''
+  candidates:
+    description: Candidates manifest (version 1, list of id, model, head) to collect evidence for many candidates at once.
+    default: ''
   evidence:
     description: New or empty trusted directory for the six evidence files, outside the candidate checkout.
     required: true
@@ -60,6 +63,7 @@ runs:
         BASE_SHA: ${{ inputs.base }}
         REFERENCE_SHA: ${{ inputs.reference }}
         HEAD_SHA: ${{ inputs.head }}
+        CANDIDATES: ${{ inputs.candidates }}
         EVIDENCE_PATH: ${{ inputs.evidence }}
         SUITE_PATH: ${{ inputs.suite }}
         PYTEST_ARGS: ${{ inputs.pytest-args }}
@@ -70,12 +74,13 @@ runs:
         PHASE_TIMEOUT: ${{ inputs.timeout }}
       run: |
         flags=()
+        if [[ -n "$CANDIDATES" ]]; then flags+=(--candidates "$CANDIDATES"); else flags+=(--head "$HEAD_SHA"); fi
         if [[ -n "$SUITE_PATH" ]]; then flags+=(--suite "$SUITE_PATH"); fi
         while IFS= read -r line; do
           if [[ -n "$line" ]]; then flags+=(--env "$line"); fi
         done <<< "$EXTRA_ENV"
         evidence=$(python3 -I "$ACTION_DIR/../collect.py" --repo "$REPO_PATH" --image "$IMAGE" \
-          --base "$BASE_SHA" --reference "$REFERENCE_SHA" --head "$HEAD_SHA" --evidence "$EVIDENCE_PATH" \
+          --base "$BASE_SHA" --reference "$REFERENCE_SHA" --evidence "$EVIDENCE_PATH" \
           --pytest-args "$PYTEST_ARGS" --memory "$MEMORY" --pids-limit "$PIDS_LIMIT" --cpus "$CPUS" \
           --timeout "$PHASE_TIMEOUT" "${flags[@]}")
         printf 'evidence=%s\n' "$evidence" >> "$GITHUB_OUTPUT"

@@ -83,8 +83,63 @@ jobs:
           VERDICT: ${{ steps.collected.outputs.verdict }}
           WEIGHT: ${{ steps.collected.outputs.weight-passing }}
         run: test "$VERDICT" = PASS && test "$WEIGHT" = 100
+      - name: Write candidates manifest
+        env:
+          GOOD: ${{ steps.benchmark.outputs.good }}
+          REGRESSION: ${{ steps.benchmark.outputs.regression }}
+        run: |
+          python3 -I -c 'import json,sys; json.dump({"version": 1, "candidates": [{"id": "demo-good", "model": "demo-model", "head": sys.argv[1]}, {"id": "demo-regression", "model": "demo-model", "head": sys.argv[2]}]}, open(sys.argv[3], "w"))' \
+            "$GOOD" "$REGRESSION" "$RUNNER_TEMP/k11-demo/candidates.json"
+      - name: Collect evidence for several candidates
+        uses: ./collect
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          image: ${{ steps.image.outputs.id }}
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          candidates: ${{ runner.temp }}/k11-demo/candidates.json
+          evidence: ${{ runner.temp }}/k11-demo/batch-evidence
+          pytest-args: /suite/test_units.py
+          memory: 256m
+          timeout: '60'
+      - uses: ./batch
+        id: batch
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          policy: demo/policy.json
+          evidence: ${{ runner.temp }}/k11-demo/batch-evidence
+          candidates: ${{ runner.temp }}/k11-demo/candidates.json
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          output: ${{ runner.temp }}/k11-demo/batch-report
+          k: 1,2
+      - name: Check pass@k
+        env:
+          SUMMARY: ${{ steps.batch.outputs.summary-json }}
+        run: |
+          python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1]))["models"][0]; assert (m["n"], m["pass"], m["pass_at_k"]) == (2, 1, {"1": 0.5, "2": 1.0}), m' "$SUMMARY"
+      - name: Write SARIF for the regression scorecard
+        uses: ./
+        id: sarif
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          policy: demo/policy.json
+          evidence: ${{ runner.temp }}/k11-demo/regression/evidence
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          head: ${{ steps.benchmark.outputs.regression }}
+          output: ${{ runner.temp }}/k11-demo/action-sarif
+          report-only: 'true'
+          sarif: ${{ runner.temp }}/k11-demo/action-sarif/results.sarif
+      - name: Check SARIF
+        env:
+          SARIF: ${{ steps.sarif.outputs.sarif }}
+        run: python3 -I -c 'import json,sys; log=json.load(open(sys.argv[1])); assert log["version"] == "2.1.0" and log["runs"][0]["tool"]["driver"]["rules"]' "$SARIF"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: k11-ai-python-code-eval-scorecards
-          path: ${{ runner.temp }}/k11-demo/**/scorecard.*
+          path: |
+            ${{ runner.temp }}/k11-demo/**/scorecard.*
+            ${{ runner.temp }}/k11-demo/batch-report/pass-at-k.*
+            ${{ runner.temp }}/k11-demo/action-sarif/results.sarif

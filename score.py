@@ -263,8 +263,8 @@ def area(status, *notes):
     return {"status": status, "notes": list(notes)}
 
 
-def annotation(level, path, message, line=None, title="K11 AI Python Code Eval"):
-    item = {"level": level, "path": path, "title": title, "message": message}
+def annotation(level, path, message, line=None, title="K11 AI Python Code Eval", rule="python-quality"):
+    item = {"level": level, "path": path, "title": title, "message": message, "rule": rule}
     if line:
         item["line"] = line
     return item
@@ -313,10 +313,10 @@ def check_python(repo, before, after, changed, reference_tree=None):
         except (SyntaxError, EvidenceError, ValueError) as exc:
             if isinstance(exc, SyntaxError):
                 problems.append(f"{path}: line {exc.lineno}: {exc.msg}")
-                annotations.append(annotation("error", path, f"Python does not compile: {exc.msg}", exc.lineno))
+                annotations.append(annotation("error", path, f"Python does not compile: {exc.msg}", exc.lineno, rule="python-compile"))
             else:
                 problems.append(f"{path}: {exc}")
-                annotations.append(annotation("error", path, str(exc)))
+                annotations.append(annotation("error", path, str(exc), rule="python-compile"))
             continue
         counts = Counter(label for category, _, label, _ in fresh if category == QUALITY)
         warnings.extend(f"Review {path}: {count} new {label} finding(s)." for label, count in sorted(counts.items()))
@@ -375,7 +375,7 @@ def check_gaming(repo, commits, changed, allowed, findings, options):
         warnings += level == "warning"
         notes.append(f"Anti-gaming: {item['path']} line {item['line']}: {item['label']}.")
         annotations.append(annotation(level, item["path"], f"Possible test gaming: {item['label']}.", item["line"],
-                                      "K11 anti-gaming check"))
+                                      "K11 anti-gaming check", "anti-gaming"))
     ratio = options["max_churn_ratio"]
     if ratio is not None:
         scoped = [path for path in changed if matches(path, allowed)]
@@ -402,7 +402,7 @@ def evaluate(repo, policy, evidence, base, reference, head):
     restricted = [path for path in changed if matches(path, protected) or not matches(path, allowed)]
     scope = area(FAIL, *(f"Protected or out-of-scope change: {path}" for path in restricted)) if restricted else area(
         PASS if changed else REVIEW, f"{len(changed)} changed paths; evaluated against the supplied scope.")
-    annotations = [annotation("error", path, "Protected or out-of-scope change for this benchmark policy.")
+    annotations = [annotation("error", path, "Protected or out-of-scope change for this benchmark policy.", rule="git-scope")
                    for path in restricted]
     runs, issues = {}, []
     for phase, commit in commits.items():

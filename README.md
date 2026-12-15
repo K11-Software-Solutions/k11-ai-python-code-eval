@@ -16,7 +16,7 @@ An evidence-based GitHub Action and Python CLI for evaluating AI-generated Pytho
 | AI-generated patch and benchmark correctness | 15% | Require the baseline to fail the specified target tests, the reference to pass, and the candidate to pass both `FAIL_TO_PASS` and `PASS_TO_PASS`. Flag patches that game the tests (see [Anti-gaming checks](#anti-gaming-checks)). |
 | Git scope and evidence-based judgment | 15% | Inspect exact Git snapshots, flag new, deleted or changed protected paths, enforce a maintainer-defined scope, and give reviewers concrete test outcomes and next steps. |
 
-All five areas must pass. Weights are informational; a passing average cannot hide a failure. `NEEDS_REVIEW` means the evidence cannot support a verdict, such as a broken test harness, wrong comparison image, or invalid baseline/reference. `FAIL` means an objective check failed, not that the patch's author is at fault. The report does not decide whether a requirement is ambiguous, a test is overly strict, or a patch is a symptom fix. That judgment belongs to a reviewer. This version uses **no LLM or API key**, and does not report `pass@k` from a single candidate.
+All five areas must pass. Weights are informational; a passing average cannot hide a failure. `NEEDS_REVIEW` means the evidence cannot support a verdict, such as a broken test harness, wrong comparison image, or invalid baseline/reference. `FAIL` means an objective check failed, not that the patch's author is at fault. The report does not decide whether a requirement is ambiguous, a test is overly strict, or a patch is a symptom fix. That judgment belongs to a reviewer. This version uses **no LLM or API key**. A single run does not report `pass@k`; use [batch scoring](#score-many-candidates-passk) for that.
 
 ## Run the demo
 
@@ -84,7 +84,62 @@ Set `comment: 'true'` to create or update one sticky PR comment with the scoreca
 | `findings-count` | Number of file and line findings |
 | `python-status`, `testing-status`, `docker-status`, `benchmark-status`, `git-status` | Status of each area |
 | `scorecard-json`, `scorecard-md` | Paths of the written scorecards |
+| `sarif` | Path of the SARIF file, when the `sarif` input is set |
 | `comment-url` | URL of the sticky PR comment, when one was posted |
+
+### SARIF for code scanning
+
+Set `sarif` to a path to also write the findings as SARIF 2.1.0, then upload it so they appear in the repository's code scanning alerts. The upload step needs `security-events: write`.
+
+```yaml
+- uses: K11-Software-Solutions/k11-ai-python-code-eval@<release>
+  id: code_eval
+  with:
+    # ...same inputs as above
+    sarif: ${{ runner.temp }}/code-eval-reports/results.sarif
+- uses: github/codeql-action/upload-sarif@v4
+  if: always() && steps.code_eval.outputs.sarif != ''
+  with:
+    sarif_file: ${{ steps.code_eval.outputs.sarif }}
+    category: k11-ai-python-code-eval
+```
+
+Rules are `k11/python-compile`, `k11/python-quality`, `k11/anti-gaming` and `k11/git-scope`. File paths are relative to the benchmark repository root, so check out that repository at the workspace root if you want alerts linked to source.
+
+### Score many candidates (pass@k)
+
+To compare models, generate several candidate patches per model for the same task, record them in a manifest, and score them together. A sample counts as correct only when its verdict is `PASS`, so scope violations and anti-gaming signals count against the model, not only failing tests. The report uses the unbiased pass@k estimator `1 - C(n-c, k) / C(n, k)` per model, and also shows how many samples resolved the required tests before scope and anti-gaming checks.
+
+```json
+{"version": 1, "candidates": [
+  {"id": "model-a-1", "model": "model-a", "head": "<full sha>"},
+  {"id": "model-a-2", "model": "model-a", "head": "<full sha>"},
+  {"id": "model-b-1", "model": "model-b", "head": "<full sha>"}
+]}
+```
+
+```yaml
+- uses: K11-Software-Solutions/k11-ai-python-code-eval/collect@<release>
+  with:
+    repo: ${{ runner.temp }}/benchmark-repo
+    image: ${{ steps.build.outputs.imageid }}
+    base: ${{ steps.harness.outputs.base }}
+    reference: ${{ steps.harness.outputs.reference }}
+    candidates: ${{ runner.temp }}/trusted/candidates.json
+    evidence: ${{ runner.temp }}/trusted/evidence
+- uses: K11-Software-Solutions/k11-ai-python-code-eval/batch@<release>
+  with:
+    repo: ${{ runner.temp }}/benchmark-repo
+    policy: ${{ runner.temp }}/trusted/policy.json
+    evidence: ${{ runner.temp }}/trusted/evidence
+    candidates: ${{ runner.temp }}/trusted/candidates.json
+    base: ${{ steps.harness.outputs.base }}
+    reference: ${{ steps.harness.outputs.reference }}
+    output: ${{ runner.temp }}/pass-at-k
+    k: 1,5,10
+```
+
+With a manifest, the collector writes `base.*` and `reference.*` once and each candidate's files to `candidates/<id>/candidate.*`. The batch action writes `pass-at-k.json`, a `pass-at-k.md` leaderboard (also added to the job summary) and one scorecard folder per candidate. It reports results and does not gate the job. A candidate with missing or invalid evidence is listed as `ERROR` and counted as incorrect. The CLI equivalent is `python -I batch.py --repo ... --policy ... --evidence ... --candidates ... --base ... --reference ... --output ...`.
 
 ### Anti-gaming checks
 

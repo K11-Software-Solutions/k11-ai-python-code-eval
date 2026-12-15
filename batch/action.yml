@@ -1,0 +1,60 @@
+name: K11 AI Python Code Eval pass@k
+description: Score many candidate patches for one task with the five-area rubric and report pass@k per model.
+branding:
+  icon: bar-chart-2
+  color: green
+inputs:
+  repo:
+    description: Path to the Git repository containing base, reference and every candidate commit.
+    required: true
+  policy:
+    description: Path to the maintainer-controlled benchmark policy JSON.
+    required: true
+  evidence:
+    description: Directory with base.*, reference.* and candidates/<id>/candidate.* evidence, for example from the collect action.
+    required: true
+  candidates:
+    description: Candidates manifest JSON (version 1, list of id, model, head).
+    required: true
+  base:
+    description: Full baseline commit SHA.
+    required: true
+  reference:
+    description: Full reference fix commit SHA.
+    required: true
+  output:
+    description: Trusted directory for pass-at-k.json, pass-at-k.md and one scorecard folder per candidate.
+    required: true
+  k:
+    description: Comma-separated k values for pass@k.
+    default: 1,5,10
+outputs:
+  summary-json:
+    description: Path of pass-at-k.json.
+    value: ${{ steps.batch.outputs.summary-json }}
+  summary-md:
+    description: Path of pass-at-k.md.
+    value: ${{ steps.batch.outputs.summary-md }}
+runs:
+  using: composite
+  steps:
+    - name: Score candidates
+      id: batch
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        REPO_PATH: ${{ inputs.repo }}
+        POLICY_PATH: ${{ inputs.policy }}
+        EVIDENCE_PATH: ${{ inputs.evidence }}
+        CANDIDATES: ${{ inputs.candidates }}
+        BASE_SHA: ${{ inputs.base }}
+        REFERENCE_SHA: ${{ inputs.reference }}
+        REPORT_PATH: ${{ inputs.output }}
+        K_VALUES: ${{ inputs.k }}
+      run: |
+        python3 -I "$ACTION_DIR/../batch.py" --repo "$REPO_PATH" --policy "$POLICY_PATH" --evidence "$EVIDENCE_PATH" \
+          --candidates "$CANDIDATES" --base "$BASE_SHA" --reference "$REFERENCE_SHA" --output "$REPORT_PATH" --k "$K_VALUES"
+        report=$(cd -- "$REPORT_PATH" && pwd)
+        printf 'summary-json=%s\n' "$report/pass-at-k.json" >> "$GITHUB_OUTPUT"
+        printf 'summary-md=%s\n' "$report/pass-at-k.md" >> "$GITHUB_OUTPUT"
+        cat -- "$report/pass-at-k.md" >> "$GITHUB_STEP_SUMMARY"
