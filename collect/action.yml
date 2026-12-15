@@ -46,6 +46,21 @@ inputs:
   timeout:
     description: Seconds per phase before the container is killed (recorded as exit 124).
     default: '300'
+  repeat:
+    description: Run each phase this many times; tests whose outcome changes are reported as non-deterministic.
+    default: '1'
+  order-checks:
+    description: Set true to also run the candidate suite in reverse order and each required test alone. Needs policy.
+    default: 'false'
+  policy:
+    description: Benchmark policy JSON; its FAIL_TO_PASS and PASS_TO_PASS tests are the ones run alone.
+    default: ''
+  isolate-limit:
+    description: Most required tests to run alone.
+    default: '20'
+  static-checks:
+    description: Set true to run ruff and mypy from the test image on changed Python files for base and candidate.
+    default: 'false'
 outputs:
   evidence:
     description: Absolute path of the evidence directory.
@@ -72,15 +87,23 @@ runs:
         PIDS_LIMIT: ${{ inputs.pids-limit }}
         CPUS: ${{ inputs.cpus }}
         PHASE_TIMEOUT: ${{ inputs.timeout }}
+        REPEAT: ${{ inputs.repeat }}
+        ORDER_CHECKS: ${{ inputs.order-checks }}
+        POLICY_PATH: ${{ inputs.policy }}
+        ISOLATE_LIMIT: ${{ inputs.isolate-limit }}
+        STATIC_CHECKS: ${{ inputs.static-checks }}
       run: |
         flags=()
         if [[ -n "$CANDIDATES" ]]; then flags+=(--candidates "$CANDIDATES"); else flags+=(--head "$HEAD_SHA"); fi
         if [[ -n "$SUITE_PATH" ]]; then flags+=(--suite "$SUITE_PATH"); fi
+        if [[ -n "$POLICY_PATH" ]]; then flags+=(--policy "$POLICY_PATH"); fi
+        if [[ "$ORDER_CHECKS" == true ]]; then flags+=(--order-checks); fi
+        if [[ "$STATIC_CHECKS" == true ]]; then flags+=(--static-checks); fi
         while IFS= read -r line; do
           if [[ -n "$line" ]]; then flags+=(--env "$line"); fi
         done <<< "$EXTRA_ENV"
         evidence=$(python3 -I "$ACTION_DIR/../collect.py" --repo "$REPO_PATH" --image "$IMAGE" \
           --base "$BASE_SHA" --reference "$REFERENCE_SHA" --evidence "$EVIDENCE_PATH" \
           --pytest-args "$PYTEST_ARGS" --memory "$MEMORY" --pids-limit "$PIDS_LIMIT" --cpus "$CPUS" \
-          --timeout "$PHASE_TIMEOUT" "${flags[@]}")
+          --timeout "$PHASE_TIMEOUT" --repeat "$REPEAT" --isolate-limit "$ISOLATE_LIMIT" "${flags[@]}")
         printf 'evidence=%s\n' "$evidence" >> "$GITHUB_OUTPUT"

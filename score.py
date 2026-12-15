@@ -101,13 +101,15 @@ def read_policy(path):
     target = strings(policy.get("fail_to_pass"), "fail_to_pass")
     regressions = strings(policy.get("pass_to_pass"), "pass_to_pass")
     require(not set(target).intersection(regressions), "A test cannot belong to both groups")
+    static = policy.get("static_checks", "enforce")
+    require(static in {"enforce", "advisory", "off"}, "static_checks must be enforce, advisory or off")
     mode = policy.get("anti_gaming", "enforce")
     require(mode in {"enforce", "advisory", "off"}, "anti_gaming must be enforce, advisory or off")
     ratio = policy.get("max_churn_ratio", 4)
     require(ratio is None or (type(ratio) in (int, float) and ratio >= 1), "max_churn_ratio must be null or a number >= 1")
     return (set(target), set(regressions), strings(policy.get("allow_changes"), "allow_changes"),
             PROTECTED + tuple(strings(policy.get("protect", []), "protect", allow_empty=True)),
-            {"anti_gaming": mode, "max_churn_ratio": ratio})
+            {"anti_gaming": mode, "max_churn_ratio": ratio, "static_checks": static})
 
 
 def parse_junit(path):
@@ -424,7 +426,7 @@ def repo_map_notes(info):
     return notes
 
 
-def task_validation(runs, issues, target, regressions):
+def task_validation(runs, issues, target, regressions, stability=None):
     """Check that the benchmark task itself is sound before trusting a verdict (guide section 4.3)."""
     def status(ok):
         return "unverified" if ok is None else "pass" if ok else "fail"
@@ -440,16 +442,21 @@ def task_validation(runs, issues, target, regressions):
          status(all(base.get(t) == "pass" and ref.get(t) == "pass" for t in regressions)) if known else "unverified"),
         ("Base and reference ran the same test inventory", status(set(base) == set(ref)) if known else "unverified"),
         ("Deterministic environment: one image ID, network disabled, no OOM", "fail" if issues else "pass"),
+        ("Required tests give the same outcome on every rerun of base and reference",
+         "unverified" if not stability or not {"base", "reference"} <= set(stability["reruns"]) else
+         "fail" if any(test in stability["flaky"].get(phase, {}) for phase in ("base", "reference")
+                       for test in target | regressions) else "pass"),
         ("Tests check the behavior in the issue, not an implementation detail", "manual"),
         ("The task gives enough information to reach a passing fix", "manual"),
     ]
     return [{"check": check, "status": result} for check, result in checks]
 
 
-def written_verdict(verdict, results, issues, failed, gaming_notes, findings, info, validation):
+def written_verdict(verdict, results, issues, failed, gaming_notes, findings, info, validation, extras=None):
     """Five-sentence verdict following the guide's template (section 5.3) with a verdict category (section 4.6)."""
     outcome = {PASS: "PASS", FAIL: "FAIL", REVIEW: "NEEDS DECISION"}[verdict]
     status = {key: value["status"] for key, value in results.items()}
+    extras = extras or {}
     secondary, not_defect = [], ""
     gaming_hits = [note for note in gaming_notes if "line" in note or "changed" in note]
     if issues:
@@ -471,6 +478,18 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         reason = "The patch changes protected or out-of-scope files: " + "; ".join(
             note.split(": ", 1)[-1] for note in results["git"]["notes"][:3]) + "."
         recommendation = "Reject: tests, harness and dependency files must not change in a benchmark patch."
+    elif status["testing"] == REVIEW and extras.get("unstable"):
+        category = "needs_decision"
+        reason = "The test evidence is not stable: " + " ".join(extras["unstable"][:3])
+        not_defect = "A non-deterministic or order-dependent test is not evidence against the patch until it is explained."
+        recommendation = "Find the shared state, time or randomness behind the instability, then rerun."
+    elif status["python"] == FAIL and extras.get("static_fail") and not any(
+            ": line " in note for note in results["python"]["notes"]):
+        category = "implementation_defect"
+        reason = (f"The patch adds {extras['static_new']} new lint or type error(s) under the repository's own "
+                  "configuration: " + "; ".join(note for note in results["python"]["notes"]
+                                                   if note.startswith(("ruff:", "mypy:"))) )
+        recommendation = "Fix the new errors, or set static_checks to advisory if the configuration is not enforced."
     elif status["python"] == FAIL:
         category = "implementation_defect"
         reason = "Changed Python source does not compile: " + "; ".join(results["python"]["notes"][2:4]) + "."
@@ -504,6 +523,8 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         recommendation = "Accept after a reviewer confirms the fix addresses the root cause, not only the tested example."
     if findings:
         secondary.append(f"{findings} new code-quality finding(s) to review")
+    if extras.get("unstable") and category not in ("needs_decision", "environment_issue"):
+        secondary.append("stability: " + " ".join(extras["unstable"][:2]))
     if info.get("loose_requirement_pins"):
         secondary.append(f"{info['loose_requirement_pins']} loosely pinned requirement(s)")
     manual = [item["check"].lower() for item in validation if item["status"] == "manual"]
@@ -525,6 +546,154 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
     return {"outcome": outcome, "category": category, "category_label": labels[category], "reason": reason,
             "secondary": secondary, "not_a_defect": not_defect, "recommendation": recommendation,
             "confidence": confidence, "text": " ".join(sentences)}
+
+
+STATIC_TOOLS = ("ruff", "mypy")
+
+
+def numbered(evidence, prefix):
+    """Evidence stems such as candidate.rerun-2 or candidate.isolated-3, in numeric order."""
+    stems = []
+    for path in evidence.glob(f"{prefix}-*.json"):
+        suffix = path.stem[len(prefix) + 1:]
+        if suffix.isdigit() and not path.is_symlink():
+            stems.append((int(suffix), path.stem))
+    return [stem for _, stem in sorted(stems)]
+
+
+def read_extra(evidence, stem, commit, image):
+    """Read an extra run; return (tests or None, problem or None, metadata)."""
+    try:
+        info = read_json(evidence / f"{stem}.json")
+        run = read_run(evidence, stem, commit)
+        require(run["image"] == image, f"{stem}: ran in a different image than the primary run")
+        return run["tests"], None, info
+    except (ValueError, OSError, ET.ParseError) as exc:
+        problem = str(exc)
+        return None, problem if problem.startswith(stem) else f"{stem}: {problem}", {}
+
+
+def check_stability(evidence, commits, runs, required):
+    """Flaky reruns and test-order checks (guide section 2.6). Returns a dict of findings."""
+    result = {"reruns": {}, "flaky": {}, "order_dependent": [], "problems": [], "order_checked": False}
+    for phase, commit in commits.items():
+        stems = numbered(evidence, f"{phase}.rerun")
+        if not stems:
+            continue
+        results = [runs[phase]["tests"]]
+        for stem in stems:
+            tests, problem, _ = read_extra(evidence, stem, commit, runs[phase]["image"])
+            if problem:
+                result["problems"].append(problem)
+            else:
+                results.append(tests)
+        outcomes = {test: [item.get(test, "missing") for item in results] for test in set().union(*results)}
+        result["reruns"][phase] = len(results)
+        flaky = {test: values for test, values in sorted(outcomes.items()) if len(set(values)) > 1}
+        if flaky:
+            result["flaky"][phase] = {test: {"failed": sum(v != "pass" for v in values), "runs": len(values)}
+                                      for test, values in flaky.items()}
+    candidate = runs["candidate"]["tests"]
+    reverse = evidence / "candidate.reverse.json"
+    if reverse.is_file():
+        result["order_checked"] = True
+        tests, problem, _ = read_extra(evidence, "candidate.reverse", commits["candidate"], runs["candidate"]["image"])
+        if problem:
+            result["problems"].append(problem)
+        else:
+            for test in sorted(set(candidate) & set(tests)):
+                if candidate[test] != tests[test]:
+                    result["order_dependent"].append({"test": test, "suite": candidate[test], "other": tests[test],
+                                                      "how": "reversed order"})
+    for stem in numbered(evidence, "candidate.isolated"):
+        result["order_checked"] = True
+        tests, problem, info = read_extra(evidence, stem, commits["candidate"], runs["candidate"]["image"])
+        selected = info.get("selected") if isinstance(info.get("selected"), str) else None
+        if problem or not selected:
+            result["problems"].append(problem or f"{stem}: missing the selected test ID")
+            continue
+        if selected not in tests:
+            result["problems"].append(f"{stem}: {selected} was not run alone; check that its JUnit ID maps to a pytest node")
+        elif candidate.get(selected) != tests[selected]:
+            result["order_dependent"].append({"test": selected, "suite": candidate.get(selected, "missing"),
+                                              "other": tests[selected], "how": "run alone"})
+    return result
+
+
+def stability_notes(stability, required):
+    notes, escalate = [], None
+    for phase, tests in stability["flaky"].items():
+        for test, counts in tests.items():
+            notes.append(f"Non-deterministic on {phase}: {test} failed {counts['failed']} of {counts['runs']} runs.")
+            if test in required:
+                escalate = REVIEW
+    for phase, total in stability["reruns"].items():
+        if phase not in stability["flaky"]:
+            notes.append(f"{phase}: same outcome for every test across {total} runs.")
+    for item in stability["order_dependent"]:
+        notes.append(f"Order-dependent: {item['test']} is {item['suite']} in the full suite but {item['other']} "
+                     f"when {item['how']}.")
+        if item["test"] in required:
+            escalate = REVIEW
+    if stability["order_checked"] and not stability["order_dependent"]:
+        notes.append("Order checks: same outcomes in reversed order and when required tests run alone.")
+    for problem in stability["problems"]:
+        notes.append(f"Extra run problem: {problem}")
+        escalate = REVIEW
+    return escalate, notes
+
+
+def read_static(evidence, phase, tool, commit):
+    path = evidence / f"{phase}.{tool}.json"
+    if not path.is_file():
+        return None
+    data = read_json(path)
+    require(data.get("commit") == commit, f"{phase}.{tool}: commit does not match")
+    findings = data.get("findings")
+    require(isinstance(findings, list) and all(isinstance(item, dict) and isinstance(item.get("path"), str)
+                                               and type(item.get("line")) is int for item in findings),
+            f"{phase}.{tool}: invalid findings")
+    return {"available": data.get("available") is True, "exit_code": data.get("exit_code"),
+            "error": data.get("error"), "findings": findings}
+
+
+def check_static(evidence, commits, changed, mode):
+    """New ruff and mypy errors in changed files under the repo's own configuration (guide section 4.7)."""
+    notes, annotations, new_total, checked = [], [], 0, False
+    for tool in STATIC_TOOLS:
+        try:
+            base, head = read_static(evidence, "base", tool, commits["base"]), read_static(evidence, "candidate", tool, commits["candidate"])
+        except (ValueError, OSError) as exc:
+            notes.append(f"{tool}: {exc}")
+            continue
+        if head is None:
+            continue
+        checked = True
+        if not head["available"]:
+            notes.append(f"{tool}: not installed in the test image; skipped.")
+            continue
+        if head["exit_code"] != 0 or (base and base["exit_code"] != 0 and base["available"]):
+            notes.append(f"{tool}: did not finish cleanly ({head.get('error') or 'exit ' + str(head['exit_code'])}); "
+                         "check the tool configuration.")
+            continue
+        seen = Counter((f["path"], f.get("code"), f.get("message")) for f in (base or {}).get("findings", []))
+        fresh = []
+        for finding in head["findings"]:
+            key = (finding["path"], finding.get("code"), finding.get("message"))
+            if finding["path"] not in changed:
+                continue
+            if seen[key]:
+                seen[key] -= 1
+            else:
+                fresh.append(finding)
+        new_total += len(fresh)
+        notes.append(f"{tool}: {len(fresh)} new error(s) in changed files under the repository's configuration.")
+        for finding in fresh[:20]:
+            annotations.append(annotation("error" if mode == "enforce" else "warning", finding["path"],
+                                          f"{tool} {finding.get('code')}: {finding.get('message')}", finding["line"] or None,
+                                          f"K11 {tool}", "static-check"))
+    status = FAIL if (new_total and mode == "enforce") else None
+    return checked, status, notes, annotations, new_total
 
 
 def check_matrix(runs, target, regressions):
@@ -604,8 +773,27 @@ def evaluate(repo, policy, evidence, base, reference, head):
     else:
         docker = area(PASS, f"Same recorded image across all runs: {runs['base']['image']}", "All runs recorded network=none and no OOM kill.")
         testing, benchmark = check_matrix(runs, target, regressions)
+    stability = None
+    if not issues:
+        stability = check_stability(evidence, commits, runs, target | regressions)
+        escalate, notes = stability_notes(stability, target | regressions)
+        testing["notes"].extend(notes)
+        if escalate == REVIEW and testing["status"] == PASS:
+            testing["status"] = REVIEW
+        elif escalate == REVIEW and testing["status"] == FAIL and any(
+                test in stability["flaky"].get("candidate", {}) for test in target | regressions):
+            testing["status"] = REVIEW
+            testing["notes"].append("A required test is non-deterministic on the candidate, so the failure is not conclusive.")
     info = repo_map(repo, after)
     python, python_annotations, gaming = check_python(repo, before, after, changed, reference_tree, info)
+    static_checked, static_status, static_notes, static_annotations, static_new = (False, None, [], [], 0)
+    if options["static_checks"] != "off":
+        static_checked, static_status, static_notes, static_annotations, static_new = check_static(
+            evidence, commits, set(changed), options["static_checks"])
+        python["notes"].extend(static_notes)
+        python_annotations.extend(static_annotations)
+        if static_status == FAIL:
+            python["status"] = FAIL
     annotations = python_annotations + annotations
     escalation, gaming_notes, gaming_annotations = check_gaming(repo, commits, changed, allowed, gaming, options)
     benchmark["notes"].extend(gaming_notes)
@@ -625,9 +813,11 @@ def evaluate(repo, policy, evidence, base, reference, head):
         failed_tests.extend(test for test, outcome in sorted(runs["base"]["tests"].items())
                             if outcome == "pass" and candidate_tests.get(test) != "pass" and test not in failed_tests)
     verdict = FAIL if FAIL in statuses else REVIEW if REVIEW in statuses else PASS
-    validation = task_validation(runs, issues, target, regressions)
+    validation = task_validation(runs, issues, target, regressions, stability)
     quality = sum(item.get("rule") == "python-quality" for item in annotations)
-    summary = written_verdict(verdict, results, issues, failed_tests, gaming_notes, quality, info, validation)
+    extras = {"static_new": static_new, "static_fail": static_status == FAIL,
+              "unstable": [note for note in testing["notes"] if note.startswith(("Non-deterministic", "Order-dependent", "Extra run"))]}
+    summary = written_verdict(verdict, results, issues, failed_tests, gaming_notes, quality, info, validation, extras)
     return {"schema_version": 1, "verdict": verdict, "verdict_summary": summary, "task_validation": validation,
             "repo_map": info,
             "weight_passing": sum(weight for key, _, weight in AREAS if results[key]["status"] == PASS),

@@ -18,6 +18,7 @@ RULES = {
     "python-quality": ("New Python code-quality finding", "warning"),
     "anti-gaming": ("Possible test gaming by the patch", "warning"),
     "git-scope": ("Protected or out-of-scope file changed", "error"),
+    "static-check": ("New lint or type error under the repository's configuration", "error"),
 }
 
 
