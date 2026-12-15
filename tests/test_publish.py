@@ -5,7 +5,7 @@ import json
 import unittest
 import urllib.error
 
-from publish import annotation_commands, comment_body, outputs, pull_request_number, upsert_comment, write_outputs
+from publish import annotation_commands, sarif, comment_body, outputs, pull_request_number, upsert_comment, write_outputs
 
 
 REPORT = {
@@ -66,6 +66,18 @@ class PublishTests(unittest.TestCase):
         fail[0] = True
         self.assertTrue(upsert_comment("api", "t", "o/r", 5, body, marker, send=fake).endswith("POST"))
         self.assertEqual(calls[-1], ("POST", "/repos/o/r/issues/5/comments"))
+
+    def test_sarif_maps_findings_to_rules_and_locations(self):
+        log = sarif({**REPORT, "commits": {"candidate": "c" * 40},
+                     "annotations": [{**REPORT["annotations"][0], "rule": "anti-gaming"}, REPORT["annotations"][1]]})
+        run = log["runs"][0]
+        self.assertEqual(log["version"], "2.1.0")
+        first, second = run["results"]
+        self.assertEqual((first["ruleId"], first["level"]), ("k11/anti-gaming", "error"))
+        self.assertEqual(first["locations"][0]["physicalLocation"]["region"], {"startLine": 3})
+        self.assertEqual(run["tool"]["driver"]["rules"][first["ruleIndex"]]["id"], "k11/anti-gaming")
+        self.assertEqual(second["ruleId"], "k11/python-quality")
+        self.assertEqual(second["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], "x.py")
 
     def test_comment_is_truncated(self):
         _, body = comment_body("x" * 70_000, "k")

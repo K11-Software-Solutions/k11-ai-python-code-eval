@@ -1,0 +1,173 @@
+"""Score many candidate patches for one benchmark task and report pass@k per model.
+
+Each candidate is scored with the same five-area rubric as score.py. A sample counts as correct only when
+its verdict is PASS, so scope violations and anti-gaming signals count against a model, not only failing tests.
+"""
+
+import argparse
+import importlib.util
+import json
+from math import comb
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+
+HERE = Path(__file__).resolve().parent
+ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+MAX_CANDIDATES = 1000
+
+
+def load_scorer():
+    spec = importlib.util.spec_from_file_location("k11_score", HERE / "score.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+score = load_scorer()
+require, EvidenceError = score.require, score.EvidenceError
+
+
+def read_manifest(path):
+    """Validate the maintainer-controlled list of candidates: id, model and full head SHA."""
+    data = score.read_json(path)
+    require(type(data.get("version")) is int and data["version"] == 1, "Unsupported candidates manifest version")
+    items = data.get("candidates")
+    require(isinstance(items, list) and 0 < len(items) <= MAX_CANDIDATES,
+            f"candidates must be a list of 1 to {MAX_CANDIDATES} entries")
+    seen = set()
+    for item in items:
+        require(isinstance(item, dict), "Each candidate must be a JSON object")
+        require(isinstance(item.get("id"), str) and re.fullmatch(ID_PATTERN, item["id"]),
+                "Candidate id must be 1-64 letters, digits, dots, dashes or underscores")
+        require(item["id"] not in seen, f"Duplicate candidate id: {item['id']}")
+        seen.add(item["id"])
+        require(isinstance(item.get("model"), str) and 0 < len(item["model"].strip()) <= 200,
+                f"{item['id']}: model must be a nonempty string")
+        require(isinstance(item.get("head"), str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", item["head"]),
+                f"{item['id']}: head must be a full lowercase commit SHA")
+    return [{"id": item["id"], "model": item["model"].strip(), "head": item["head"]} for item in items]
+
+
+def pass_at_k(n, c, k):
+    """Unbiased pass@k estimator (Chen et al., 2021): 1 - C(n-c, k) / C(n, k)."""
+    if k > n:
+        return None
+    if n - c < k:
+        return 1.0
+    return 1.0 - comb(n - c, k) / comb(n, k)
+
+
+def stage(evidence, candidate_id, destination):
+    """Copy shared base/reference evidence and one candidate's evidence into a scorer-shaped directory."""
+    destination.mkdir()
+    sources = {f"{phase}.{ext}": evidence / f"{phase}.{ext}" for phase in ("base", "reference") for ext in ("json", "xml")}
+    sources.update({f"candidate.{ext}": evidence / "candidates" / candidate_id / f"candidate.{ext}" for ext in ("json", "xml")})
+    for name, source in sources.items():
+        require(source.is_file() and not source.is_symlink(), f"Missing regular evidence file: {source.relative_to(evidence)}")
+        shutil.copyfile(source, destination / name)
+    return destination
+
+
+def evaluate_batch(repo, policy, evidence, base, reference, candidates, output, ks):
+    results = []
+    with TemporaryDirectory(prefix="k11-batch-") as temp:
+        for item in candidates:
+            entry = {**item, "verdict": "ERROR", "weight_passing": 0, "resolved": False}
+            try:
+                staged = stage(evidence, item["id"], Path(temp) / item["id"])
+                report = score.evaluate(repo, policy, staged, base, reference, item["head"])
+            except (ValueError, OSError, subprocess.SubprocessError, score.ET.ParseError) as exc:
+                entry["error"] = str(exc)
+                results.append(entry)
+                continue
+            target = output / item["id"]
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "scorecard.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            (target / "scorecard.md").write_text(score.markdown(report), encoding="utf-8")
+            statuses = {area["id"]: area["status"] for area in report["areas"]}
+            entry.update(verdict=report["verdict"], weight_passing=report["weight_passing"],
+                         resolved=statuses.get("testing") == "PASS", failed_tests=report["failed_tests"],
+                         scorecard=f"{item['id']}/scorecard.md")
+            results.append(entry)
+    models = []
+    for model in sorted({entry["model"] for entry in results}):
+        group = [entry for entry in results if entry["model"] == model]
+        n, correct = len(group), sum(entry["verdict"] == "PASS" for entry in group)
+        models.append({
+            "model": model, "n": n, "pass": correct,
+            "fail": sum(entry["verdict"] == "FAIL" for entry in group),
+            "needs_review": sum(entry["verdict"] == "NEEDS_REVIEW" for entry in group),
+            "error": sum(entry["verdict"] == "ERROR" for entry in group),
+            "resolved": sum(entry["resolved"] for entry in group),
+            "pass_at_k": {str(k): pass_at_k(n, correct, k) for k in ks},
+        })
+    models.sort(key=lambda row: (-(row["pass_at_k"].get(str(ks[0])) or 0), row["model"]))
+    unqualified = all(entry["verdict"] in ("NEEDS_REVIEW", "ERROR") for entry in results)
+    return {"schema_version": 1, "commits": {"base": base, "reference": reference}, "k": list(ks),
+            "benchmark_note": "Every candidate is NEEDS_REVIEW or ERROR; check the base/reference evidence and harness first."
+            if unqualified else "", "models": models, "candidates": results}
+
+
+def markdown(summary):
+    def esc(value):
+        return re.sub(r"[&<>\\`*\[\]|~]", lambda m: f"&#{ord(m[0])};", str(value).replace("\n", " ").replace("\r", " "))
+
+    def pct(value):
+        return "n/a" if value is None else f"{value:.1%}"
+
+    ks = summary["k"]
+    lines = ["# K11 AI Python Code Eval: pass@k", "",
+             f"- Base: `{summary['commits']['base']}`", f"- Reference: `{summary['commits']['reference']}`", "",
+             "A sample is correct only when all five areas PASS. Resolved counts samples whose required tests pass, "
+             "before scope and anti-gaming checks.", ""]
+    if summary["benchmark_note"]:
+        lines.extend([f"**{summary['benchmark_note']}**", ""])
+    lines.extend(["## Leaderboard", "",
+                  "| Model | n | PASS | FAIL | NEEDS_REVIEW | ERROR | Resolved | " + " | ".join(f"pass@{k}" for k in ks) + " |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | " + " | ".join("---:" for _ in ks) + " |"])
+    for row in summary["models"]:
+        lines.append(f"| {esc(row['model'])} | {row['n']} | {row['pass']} | {row['fail']} | {row['needs_review']} | "
+                     f"{row['error']} | {row['resolved']} | " + " | ".join(pct(row["pass_at_k"][str(k)]) for k in ks) + " |")
+    lines.extend(["", "## Candidates", "", "| Candidate | Model | Verdict | Weight | Detail |", "| --- | --- | --- | ---: | --- |"])
+    for entry in summary["candidates"]:
+        detail = esc(entry["error"]) if "error" in entry else f"[scorecard]({entry['scorecard']})"
+        lines.append(f"| {esc(entry['id'])} | {esc(entry['model'])} | {entry['verdict']} | {entry['weight_passing']} | {detail} |")
+    return "\n".join([*lines, ""])
+
+
+def parse_ks(text):
+    values = sorted({int(part) for part in text.split(",") if part.strip()})
+    require(values and all(0 < value <= MAX_CANDIDATES for value in values), "--k must list positive integers")
+    return values
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name in ("repo", "policy", "evidence", "candidates", "output"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--reference", required=True)
+    parser.add_argument("--k", default="1,5,10", help="Comma-separated k values for pass@k.")
+    args = parser.parse_args()
+    try:
+        ks = parse_ks(args.k)
+        candidates = read_manifest(args.candidates)
+        args.output.mkdir(parents=True, exist_ok=True)
+        summary = evaluate_batch(args.repo, args.policy, args.evidence, args.base, args.reference, candidates,
+                                 args.output, ks)
+        (args.output / "pass-at-k.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        (args.output / "pass-at-k.md").write_text(markdown(summary), encoding="utf-8")
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f"K11 batch scoring failed: {exc}", file=sys.stderr)
+        return 2
+    print(args.output / "pass-at-k.json")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

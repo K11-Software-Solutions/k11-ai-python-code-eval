@@ -144,7 +144,7 @@ class ScoreTests(unittest.TestCase):
         report = self.report()
         self.assertEqual(report["verdict"], "PASS")
         self.assertEqual(report["annotations"], [{"level": "warning", "path": "model.py", "title": "K11 AI Python Code Eval",
-                                                  "message": "New mutable default argument.", "line": 1}])
+                                                  "message": "New mutable default argument.", "rule": "python-quality", "line": 1}])
 
     def test_syntax_error_is_annotated_with_its_line(self):
         self.recommit_candidate("VALUE = 1\nreturn 1\n")

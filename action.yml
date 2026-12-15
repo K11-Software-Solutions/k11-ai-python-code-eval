@@ -40,6 +40,9 @@ inputs:
   pr-number:
     description: PR to comment on. Defaults to the pull request in the triggering event.
     default: ''
+  sarif:
+    description: Optional path for a SARIF 2.1.0 file of the findings, to upload with github/codeql-action/upload-sarif.
+    default: ''
   github-token:
     description: Token used only for the PR comment.
     default: ${{ github.token }}
@@ -80,6 +83,9 @@ outputs:
   scorecard-md:
     description: Path of scorecard.md.
     value: ${{ steps.score.outputs.scorecard-md }}
+  sarif:
+    description: Absolute path of the SARIF file, when one was written.
+    value: ${{ steps.score.outputs.sarif }}
   comment-url:
     description: URL of the sticky PR comment, when one was posted.
     value: ${{ steps.score.outputs.comment-url }}
@@ -103,6 +109,7 @@ runs:
         COMMENT: ${{ inputs.comment }}
         COMMENT_KEY: ${{ inputs.comment-key }}
         PR_NUMBER: ${{ inputs.pr-number }}
+        SARIF_PATH: ${{ inputs.sarif }}
         K11_TOKEN: ${{ inputs.github-token }}
       run: |
         flags=()
@@ -118,6 +125,7 @@ runs:
             publish=(--scorecard "$REPORT_PATH" --comment-key "$COMMENT_KEY" --pr-number "$PR_NUMBER")
             if [[ "$ANNOTATIONS" != false ]]; then publish+=(--annotations); fi
             if [[ "$COMMENT" == true ]]; then publish+=(--comment); fi
+            if [[ -n "$SARIF_PATH" ]]; then publish+=(--sarif "$SARIF_PATH"); fi
             GITHUB_TOKEN="$K11_TOKEN" python3 -I "$ACTION_DIR/publish.py" "${publish[@]}" \
               || echo "::warning title=K11 AI Python Code Eval::Could not publish outputs, annotations or the PR comment."
             ;;
