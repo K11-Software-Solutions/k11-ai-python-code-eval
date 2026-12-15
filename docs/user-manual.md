@@ -13,7 +13,7 @@ K11 AI Python Code Eval asks two questions about a Python patch: **Did it fix th
 
 ## 1. First Run
 
-Use Python 3.11 or newer, Git, and a running Docker engine. The first Docker build may download the base image and pinned test dependencies. The demo's test containers run with networking disabled. Run this from the directory where you want the demo checkout:
+Use Python 3.11.4 or newer, Git, and a running Docker engine. The first Docker build may download the base image and pinned test dependencies. The demo's test containers run with networking disabled. Run this from the directory where you want the demo checkout:
 
 ```sh
 git clone --branch v0.1.0 --depth 1 https://github.com/K11-Software-Solutions/k11-ai-python-code-eval.git
@@ -76,7 +76,7 @@ The candidate exits `1`. The scorecard records `Baseline pass lost: test_units::
 | Python engineering and repo comprehension | 25% | Check changed source compilation, repo layout, and advisory findings such as mutable defaults or swallowed exceptions. The scorer does not import the candidate. |
 | Unit testing, reproduction and debugging | 25% | Compare test inventories, exits and per-test outcomes. Look at the first required test or baseline pass that was lost. |
 | Docker test environment | 20% | Confirm runs report the same image ID, networking disabled and no OOM kill. Collection or command errors are signals to inspect the harness. |
-| AI-generated patch and benchmark correctness | 15% | Check that the base reproduced the target failure, the reference satisfied the required tests, and the candidate fixed the target without regressions. |
+| AI-generated patch and benchmark correctness | 15% | Check that the base reproduced the target failure, the reference satisfied the required tests, and the candidate fixed the target without regressions. Inspect any anti-gaming line annotations: test-environment detection, special-cased constants, hard-coded test literals or excess churn. |
 | Git scope and evidence-based judgment | 15% | Check the commit SHAs, changed paths and any protected or out-of-scope files before approving the patch. |
 
 | Verdict | Meaning | Default CLI exit |
@@ -92,7 +92,7 @@ An invalid invocation or policy can also exit `2`, but without a scorecard. Repo
 1. **Choose the commits.** Use three distinct full commit SHAs from the same Git object store. Base must be an ancestor of both reference and candidate. Pin the buggy baseline or select the merge base yourself. A shallow checkout of only the candidate is not enough.
 2. **Write the policy.** Start from [`demo/policy.json`](../demo/policy.json). In `fail_to_pass`, list the tests that must fail on base and pass on reference and candidate. In `pass_to_pass`, list behavior that must remain passing. Both lists must be nonempty and disjoint. IDs are `classname::name` from the JUnit `<testcase>` attributes, not necessarily pytest's printed node IDs. Keep parameter suffixes when they appear in `name`.
 3. **Define patch scope.** `allow_changes` lists case-sensitive Git path patterns. `protect` adds paths to the built-in protections for tests, workflows, harness settings and dependency files. Keep the policy and tests outside candidate control.
-4. **Collect the same evidence for each commit.** Use the same trusted Docker image and unchanged pytest suite, with networking disabled at test time. Capture JUnit XML (for example with `python -m pytest --junitxml=results.xml` inside the trusted harness) and the original exit status before any cleanup. The reference must exit `0` with every required case passing, and its test inventory must match base. A qualified candidate must pass required cases, preserve baseline passes, and have the same inventory.
+4. **Collect the same evidence for each commit.** The `collect` action (or `collect.py`) does this for you; see the README's [Collect evidence](../README.md#collect-evidence) section. Use the same trusted Docker image and unchanged pytest suite, with networking disabled at test time. Capture JUnit XML (for example with `python -m pytest --junitxml=results.xml` inside the trusted harness) and the original exit status before any cleanup. The reference must exit `0` with every required case passing, and its test inventory must match base. A qualified candidate must pass required cases, preserve baseline passes, and have the same inventory.
 
 The scorer expects these six files directly inside the evidence directory:
 
@@ -137,4 +137,7 @@ The action sets the check outcome. Your repository rules determine whether it bl
 | Base or reference does not qualify | Reproduce the bug on the pinned base and validate the reference before interpreting candidate results. Check the policy and suite for unintended changes. |
 | Docker evidence does not qualify | Check the recorded SHA, image ID, `network` and `oom_killed`, then verify the run exit matches the XML outcomes. |
 | Check is red but the PR can still merge | Check report-only mode, any `continue-on-error`, the exact required job name, branch rule enforcement and bypass permissions. |
+| Phase recorded exit `124` | The collector killed a run that passed its `timeout`. Raise `timeout` or look for a hang in the log. |
+| Benchmark area is `NEEDS_REVIEW` with an anti-gaming note | Read the flagged line. If it is legitimate, set `anti_gaming` to `advisory` or raise `max_churn_ratio` in the policy. |
+| No PR comment | Grant `pull-requests: write`. Fork PRs get a read-only token, so post from a trusted workflow instead. |
 | No scorecard or artifact | Read the scoring step's log for invalid policy, Git or path errors. Check that the upload uses `if: always()` and the same directory as `output`. |
