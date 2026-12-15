@@ -4,7 +4,7 @@ import json
 import subprocess
 import unittest
 
-from score import EvidenceError, evaluate, markdown, parse_junit, python_findings, read_run
+from score import EvidenceError, evaluate, markdown, parse_junit, python_findings, read_run, scorecard_html
 
 
 IMAGE = "sha256:" + "1" * 64
@@ -205,6 +205,63 @@ class ScoreTests(unittest.TestCase):
         report = self.report()
         self.assertEqual(report["annotations"], [])
         self.assertEqual(report["verdict"], "PASS")
+
+    def test_html_scorecard_is_self_contained_and_escaped(self):
+        self.write_run("candidate", self.head, 1, '', '<failure/>')
+        report = self.report()
+        report["test_comparisons"][0]["id"] = '<script>alert(1)</script>'
+        page = scorecard_html(report)
+        self.assertTrue(page.startswith("<!DOCTYPE html>"))
+        self.assertIn('<span class="badge FAIL">FAIL</span>', page)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
+        self.assertNotIn("<script>", page)
+        self.assertNotIn("http", page.split("</head>")[0].replace("http-equiv", ""))
+        self.assertIn(KEPT, page)
+
+    def test_verdict_categories_follow_the_evidence(self):
+        summary = self.report()["verdict_summary"]
+        self.assertEqual((summary["outcome"], summary["category"]), ("PASS", "none"))
+        self.write_run("candidate", self.head, 1, '', '<failure/>')
+        summary = self.report()["verdict_summary"]
+        self.assertEqual(summary["category"], "implementation_defect")
+        self.assertIn(KEPT, summary["reason"])
+        self.write_run("candidate", self.head, 2, '', '')
+        summary = self.report()["verdict_summary"]
+        self.assertEqual((summary["outcome"], summary["category"]), ("NEEDS DECISION", "environment_issue"))
+        self.assertIn("collection error", summary["reason"])
+        self.assertIn("Base and reference ran cleanly", summary["not_a_defect"])
+        self.write_run("candidate", self.head, 0, '', '')
+        self.write_run("base", self.base, 0, '', '')
+        report = self.report()
+        self.assertEqual(report["verdict_summary"]["category"], "task_issue")
+        self.assertEqual(report["task_validation"][0]["status"], "fail")
+        self.assertIn("## Task validation", markdown(report))
+
+    def test_repo_map_describes_structure(self):
+        self.git("switch", "-q", "--detach", self.base)
+        files = {"pyproject.toml": '[project]\nrequires-python = ">=3.10"\n[tool.pytest.ini_options]\n',
+                 "requirements.txt": "requests\nflask==3.0.0\n", "README.md": "x", "src/pkg/__init__.py": "",
+                 "tests/conftest.py": "", "tests/test_a.py": "", ".github/workflows/ci.yml": "on: push\n", "Dockerfile": "FROM x\n"}
+        for name, text in files.items():
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text(text, encoding="utf-8")
+        self.head = self.commit("candidate with structure", "VALUE = 1\n")
+        self.write_run("candidate", self.head, 0, '', '')
+        info = self.report()["repo_map"]
+        self.assertEqual((info["layout"], info["requires_python"], info["loose_requirement_pins"]), ("src", ">=3.10", 1))
+        self.assertEqual(info["conftest"], ["tests/conftest.py"])
+        self.assertIn("pyproject.toml", info["test_config"])
+        self.assertEqual((info["ci"], info["containers"], info["docs"]), ([".github/workflows/ci.yml"], ["Dockerfile"], ["README.md"]))
+
+    def test_python_pitfalls_are_flagged(self):
+        source = (b"import datetime\n"
+                  b"def f(x):\n    try:\n        return x is 'a'\n    except Exception:\n        return None\n"
+                  b"def g():\n    return [lambda: i for i in range(3)] + [datetime.datetime.utcnow()]\n"
+                  b"fs = []\nfor i in range(3):\n    fs.append(lambda: i)\n")
+        labels = {label for _, _, label, _ in python_findings(source)}
+        for expected in ("identity comparison with a literal (is instead of ==)", "naive datetime (no time zone)",
+                         "broad except returns a constant (possible symptom fix)", "lambda in a loop captures the loop variable late"):
+            self.assertIn(expected, labels)
 
     def test_invalid_anti_gaming_mode_is_rejected(self):
         self.write_policy(anti_gaming="sometimes")

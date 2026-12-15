@@ -82,7 +82,8 @@ jobs:
         env:
           VERDICT: ${{ steps.collected.outputs.verdict }}
           WEIGHT: ${{ steps.collected.outputs.weight-passing }}
-        run: test "$VERDICT" = PASS && test "$WEIGHT" = 100
+          HTML: ${{ steps.collected.outputs.scorecard-html }}
+        run: test "$VERDICT" = PASS && test "$WEIGHT" = 100 && grep -q 'badge PASS' "$HTML"
       - name: Write candidates manifest
         env:
           GOOD: ${{ steps.benchmark.outputs.good }}
@@ -116,7 +117,9 @@ jobs:
       - name: Check pass@k
         env:
           SUMMARY: ${{ steps.batch.outputs.summary-json }}
+          SUMMARY_HTML: ${{ steps.batch.outputs.summary-html }}
         run: |
+          grep -q 'demo-good/scorecard.html' "$SUMMARY_HTML"
           python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1]))["models"][0]; assert (m["n"], m["pass"], m["pass_at_k"]) == (2, 1, {"1": 0.5, "2": 1.0}), m' "$SUMMARY"
       - name: Write SARIF for the regression scorecard
         uses: ./
@@ -142,4 +145,5 @@ jobs:
           path: |
             ${{ runner.temp }}/k11-demo/**/scorecard.*
             ${{ runner.temp }}/k11-demo/batch-report/pass-at-k.*
+            ${{ runner.temp }}/k11-demo/batch-report/*/scorecard.*
             ${{ runner.temp }}/k11-demo/action-sarif/results.sarif

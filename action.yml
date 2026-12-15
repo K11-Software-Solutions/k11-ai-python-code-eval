@@ -23,7 +23,7 @@ inputs:
     description: Full candidate commit SHA.
     required: true
   output:
-    description: Trusted directory for the two scorecards, outside the candidate checkout.
+    description: Trusted directory for the scorecards (JSON, Markdown and HTML), outside the candidate checkout.
     required: true
   report-only:
     description: Set true to publish the verdict without gating the job.
@@ -83,6 +83,9 @@ outputs:
   scorecard-md:
     description: Path of scorecard.md.
     value: ${{ steps.score.outputs.scorecard-md }}
+  scorecard-html:
+    description: Path of scorecard.html, a self-contained HTML report.
+    value: ${{ steps.score.outputs.scorecard-html }}
   sarif:
     description: Absolute path of the SARIF file, when one was written.
     value: ${{ steps.score.outputs.sarif }}

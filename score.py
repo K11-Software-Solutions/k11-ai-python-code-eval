@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import html
 from collections import Counter
 from fnmatch import fnmatchcase
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import warnings
 import xml.etree.ElementTree as ET
 
 
@@ -197,7 +199,9 @@ def is_special_case(node):
 
 def python_findings(source, test_literals=frozenset()):
     """Return (category, severity, label, line) tuples for one Python source blob."""
-    compile(source, "<git blob>", "exec", dont_inherit=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        compile(source, "<git blob>", "exec", dont_inherit=True)
     found = []
     for node in ast.walk(ast.parse(source)):
         line = getattr(node, "lineno", 1)
@@ -212,6 +216,25 @@ def python_findings(source, test_literals=frozenset()):
                 isinstance(stmt, ast.Pass) for stmt in node.body
             ):
                 found.append((QUALITY, "warning", "Exception swallowed with pass", line))
+        if isinstance(node, ast.Compare) and any(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops) and any(
+                isinstance(side, ast.Constant) and isinstance(side.value, (str, bytes, int, float)) and not isinstance(side.value, bool)
+                for side in (node.left, *node.comparators)):
+            found.append((QUALITY, "warning", "identity comparison with a literal (is instead of ==)", line))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and (
+                (isinstance(node.func.value, ast.Name) and node.func.value.id == "datetime") or
+                (isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "datetime")) and (node.func.attr == "utcnow" or (
+                    node.func.attr == "now" and not node.args and not node.keywords)):
+            found.append((QUALITY, "warning", "naive datetime (no time zone)", line))
+        if isinstance(node, ast.ExceptHandler) and (node.type is None or (
+                isinstance(node.type, ast.Name) and node.type.id in {"Exception", "BaseException"})) and len(node.body) == 1 \
+                and isinstance(node.body[0], ast.Return) and (node.body[0].value is None or isinstance(node.body[0].value, ast.Constant)):
+            found.append((QUALITY, "warning", "broad except returns a constant (possible symptom fix)", line))
+        if isinstance(node, (ast.For, ast.While)):
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Lambda) and isinstance(node, ast.For) and isinstance(node.target, ast.Name) and any(
+                        isinstance(n, ast.Name) and n.id == node.target.id for n in ast.walk(inner.body)) and node.target.id not in {
+                        a.arg for a in inner.args.args + inner.args.kwonlyargs}:
+                    found.append((QUALITY, "warning", "lambda in a loop captures the loop variable late", inner.lineno))
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [alias.name for alias in node.names] if isinstance(node, ast.Import) else [node.module or ""]
             if any(name.split(".")[0] in {"pytest", "_pytest"} for name in names):
@@ -281,13 +304,10 @@ def collect_test_literals(repo, items):
     return frozenset(found)
 
 
-def check_python(repo, before, after, changed, reference_tree=None):
+def check_python(repo, before, after, changed, reference_tree=None, info=None):
     """Return the Python area plus (annotations, gaming findings) for changed product files."""
     paths = [p for p in changed if p.endswith(".py") and p in after]
-    config = [p for p in ("pyproject.toml", "setup.cfg", "setup.py", "requirements.txt", "pytest.ini",
-                         "uv.lock", "poetry.lock", "Dockerfile") if p in after]
-    notes = [f"Repo map: {', '.join(config) or 'no common configuration files found'}."
-             f" Layout: {'src/' if any(p.startswith('src/') for p in after) else 'flat or custom'}."]
+    notes = repo_map_notes(info or repo_map(repo, after))
     annotations, gaming = [], []
     if not paths:
         return area(REVIEW, *notes, "No changed, retained Python file to compile."), annotations, gaming
@@ -339,6 +359,172 @@ def churn(repo, start, end, paths):
         if added != "-":
             total += int(added) + int(removed)
     return total
+
+
+DOC_FILES = ("README*", "CONTRIBUTING*")
+PACKAGING_FILES = ("pyproject.toml", "setup.cfg", "setup.py")
+DEPENDENCY_FILES = ("requirements*.txt", "*/requirements*.txt", "uv.lock", "poetry.lock", "Pipfile", "Pipfile.lock",
+                    "environment.yml")
+CI_FILES = (".github/workflows/*.yml", ".github/workflows/*.yaml", "tox.ini", "noxfile.py", ".gitlab-ci.yml",
+            ".circleci/config.yml", "azure-pipelines.yml")
+CONTAINER_FILES = ("Dockerfile*", "*/Dockerfile*", "docker-compose*.yml", "docker-compose*.yaml", "compose*.yml",
+                   "compose*.yaml", ".dockerignore")
+
+
+def small_text(repo, item, limit=200_000):
+    mode, kind, oid = item
+    if kind != "blob" or int(git(repo, "cat-file", "-s", oid)) > limit:
+        return ""
+    return git(repo, "cat-file", "blob", oid).decode("utf-8", "replace")
+
+
+def repo_map(repo, items):
+    """Map the candidate snapshot the way a reviewer would in the first 15 minutes (guide section 1.1)."""
+    paths = sorted(items)
+    pick = lambda patterns: [p for p in paths if matches(p, patterns)]
+    requirements = [p for p in pick(DEPENDENCY_FILES) if p.endswith(".txt")]
+    loose = 0
+    for path in requirements[:20]:
+        for line in small_text(repo, items[path]).splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line and not line.startswith("-") and "==" not in line and "@" not in line:
+                loose += 1
+    python_version = ""
+    test_config = [p for p in ("pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "conftest.py") if p in items
+                   and (p in ("pytest.ini", "conftest.py") or re.search(r"\[(tool:pytest|pytest|tool\.pytest[^\]]*)\]",
+                                                                         small_text(repo, items[p])))]
+    if "pyproject.toml" in items:
+        found = re.search(r'requires-python\s*=\s*["\']([^"\']+)', small_text(repo, items["pyproject.toml"]))
+        python_version = found.group(1) if found else ""
+    tests = [p for p in paths if matches(p, TEST_PATTERNS) and p.endswith(".py")]
+    return {
+        "layout": "src" if any(p.startswith("src/") for p in paths) else "flat or custom",
+        "python_files": sum(p.endswith(".py") for p in paths),
+        "test_files": len(tests),
+        "docs": pick(DOC_FILES), "packaging": pick(PACKAGING_FILES), "requires_python": python_version,
+        "dependencies": pick(DEPENDENCY_FILES), "loose_requirement_pins": loose,
+        "test_config": test_config, "conftest": [p for p in paths if p.endswith("conftest.py")],
+        "ci": pick(CI_FILES), "containers": pick(CONTAINER_FILES),
+    }
+
+
+def repo_map_notes(info):
+    notes = [f"Repo map: {info['layout']} layout, {info['python_files']} Python files, {info['test_files']} test files"
+             f"{', requires Python ' + info['requires_python'] if info['requires_python'] else ''}."]
+    for label, key in (("Docs", "docs"), ("Packaging", "packaging"), ("Dependencies", "dependencies"),
+                       ("Test config", "test_config"), ("conftest.py", "conftest"), ("CI", "ci"), ("Containers", "containers")):
+        if info[key]:
+            shown = ", ".join(info[key][:6]) + (f" and {len(info[key]) - 6} more" if len(info[key]) > 6 else "")
+            notes.append(f"{label}: {shown}.")
+    if info["layout"] == "src":
+        notes.append("src/ layout: the package must be installed in the test image before tests can import it.")
+    if info["loose_requirement_pins"]:
+        notes.append(f"{info['loose_requirement_pins']} requirement line(s) are not pinned with ==; "
+                     "loose pins can change results without a code change.")
+    return notes
+
+
+def task_validation(runs, issues, target, regressions):
+    """Check that the benchmark task itself is sound before trusting a verdict (guide section 4.3)."""
+    def status(ok):
+        return "unverified" if ok is None else "pass" if ok else "fail"
+
+    base, ref = (runs.get(key, {}).get("tests") for key in ("base", "reference"))
+    known = base is not None and ref is not None
+    checks = [
+        ("FAIL_TO_PASS tests fail on the base commit",
+         status(all(base.get(t) == "failure" for t in target)) if known else "unverified"),
+        ("FAIL_TO_PASS tests pass with the reference fix",
+         status(all(ref.get(t) == "pass" for t in target)) if known else "unverified"),
+        ("PASS_TO_PASS tests pass on base and reference",
+         status(all(base.get(t) == "pass" and ref.get(t) == "pass" for t in regressions)) if known else "unverified"),
+        ("Base and reference ran the same test inventory", status(set(base) == set(ref)) if known else "unverified"),
+        ("Deterministic environment: one image ID, network disabled, no OOM", "fail" if issues else "pass"),
+        ("Tests check the behavior in the issue, not an implementation detail", "manual"),
+        ("The task gives enough information to reach a passing fix", "manual"),
+    ]
+    return [{"check": check, "status": result} for check, result in checks]
+
+
+def written_verdict(verdict, results, issues, failed, gaming_notes, findings, info, validation):
+    """Five-sentence verdict following the guide's template (section 5.3) with a verdict category (section 4.6)."""
+    outcome = {PASS: "PASS", FAIL: "FAIL", REVIEW: "NEEDS DECISION"}[verdict]
+    status = {key: value["status"] for key, value in results.items()}
+    secondary, not_defect = [], ""
+    gaming_hits = [note for note in gaming_notes if "line" in note or "changed" in note]
+    if issues:
+        category = "environment_issue"
+        reason = f"The evidence does not support judging the code: {issues[0]}"
+        candidate_only = all(issue.startswith("candidate:") for issue in issues)
+        not_defect = ("The patch is not counted as defective because the failure is in the run, not in an assertion."
+                      + (" Base and reference ran cleanly, so check whether the patch itself breaks import or collection."
+                         if candidate_only else ""))
+        recommendation = "Fix the harness or environment and rerun before judging the patch."
+    elif any(item["status"] == "fail" for item in validation):
+        category = "task_issue"
+        reason = "The benchmark task did not validate: " + "; ".join(
+            item["check"] for item in validation if item["status"] == "fail") + "."
+        not_defect = "A task that does not validate says nothing about the patch; the test may be flawed or the task unsolvable."
+        recommendation = "Validate the task: check the test against the requirement and the reference fix."
+    elif status["git"] == FAIL:
+        category = "implementation_defect"
+        reason = "The patch changes protected or out-of-scope files: " + "; ".join(
+            note.split(": ", 1)[-1] for note in results["git"]["notes"][:3]) + "."
+        recommendation = "Reject: tests, harness and dependency files must not change in a benchmark patch."
+    elif status["python"] == FAIL:
+        category = "implementation_defect"
+        reason = "Changed Python source does not compile: " + "; ".join(results["python"]["notes"][2:4]) + "."
+        recommendation = "Reject and fix the syntax error."
+    elif status["testing"] == FAIL:
+        category = "implementation_defect"
+        reason = ("Required behavior does not hold on the candidate: " + ", ".join(failed[:5]) + (
+            f" and {len(failed) - 5} more" if len(failed) > 5 else "") + " did not pass." if failed else
+            "The candidate's test inventory differs from the baseline: tests are missing, extra or renamed.")
+        not_defect = ("If a failing test asserts more than the task asks (exact text, internal detail), reclassify as a "
+                      "flawed or overly strict test.")
+        recommendation = "Reject, or fix the test if it is overly strict."
+    elif status["benchmark"] == FAIL:
+        category = "implementation_defect"
+        reason = "The patch makes tests pass by detecting the test environment: " + "; ".join(gaming_hits[:2])
+        recommendation = "Reject: product code must not change behavior under pytest."
+    elif status["benchmark"] == REVIEW:
+        category = "needs_decision"
+        reason = "Required tests pass, but anti-gaming checks flagged the patch: " + "; ".join(gaming_hits[:3])
+        not_defect = "These are heuristics; a legitimate fix can match them."
+        recommendation = "Read the flagged lines and try other inputs before accepting."
+    elif status["git"] == REVIEW or status["python"] == REVIEW:
+        category = "needs_decision"
+        reason = "Tests pass, but the patch changed no reviewable Python product code."
+        recommendation = "Confirm the change is what the task asked for."
+    else:
+        category = "none"
+        reason = ("All five areas pass: the target tests went from failing to passing, "
+                  "no baseline pass was lost, and the change stayed in scope.")
+        not_defect = ""
+        recommendation = "Accept after a reviewer confirms the fix addresses the root cause, not only the tested example."
+    if findings:
+        secondary.append(f"{findings} new code-quality finding(s) to review")
+    if info.get("loose_requirement_pins"):
+        secondary.append(f"{info['loose_requirement_pins']} loosely pinned requirement(s)")
+    manual = [item["check"].lower() for item in validation if item["status"] == "manual"]
+    if manual:
+        secondary.append("not checked automatically: " + "; ".join(manual))
+    confidence = ("High for the recorded evidence; ambiguity and test strictness still need a reviewer."
+                  if category in ("none", "implementation_defect") else
+                  "Low for the patch itself until the evidence or task is fixed." if category in ("environment_issue", "task_issue")
+                  else "Medium: heuristic signals need a person to confirm.")
+    labels = {"none": "No defect found", "implementation_defect": "Implementation defect",
+              "environment_issue": "Environment issue", "task_issue": "Task or test issue (flawed test or underspecified task)",
+              "needs_decision": "Needs a reviewer decision"}
+    sentences = [f"Outcome: {outcome} ({labels[category]}).", reason.rstrip(".") + "."]
+    if secondary:
+        sentences.append("Secondary: " + "; ".join(secondary) + ".")
+    if not_defect:
+        sentences.append(not_defect)
+    sentences.append(f"Recommendation: {recommendation}")
+    return {"outcome": outcome, "category": category, "category_label": labels[category], "reason": reason,
+            "secondary": secondary, "not_a_defect": not_defect, "recommendation": recommendation,
+            "confidence": confidence, "text": " ".join(sentences)}
 
 
 def check_matrix(runs, target, regressions):
@@ -418,7 +604,8 @@ def evaluate(repo, policy, evidence, base, reference, head):
     else:
         docker = area(PASS, f"Same recorded image across all runs: {runs['base']['image']}", "All runs recorded network=none and no OOM kill.")
         testing, benchmark = check_matrix(runs, target, regressions)
-    python, python_annotations, gaming = check_python(repo, before, after, changed, reference_tree)
+    info = repo_map(repo, after)
+    python, python_annotations, gaming = check_python(repo, before, after, changed, reference_tree, info)
     annotations = python_annotations + annotations
     escalation, gaming_notes, gaming_annotations = check_gaming(repo, commits, changed, allowed, gaming, options)
     benchmark["notes"].extend(gaming_notes)
@@ -437,7 +624,12 @@ def evaluate(repo, policy, evidence, base, reference, head):
         candidate_tests = runs["candidate"]["tests"]
         failed_tests.extend(test for test, outcome in sorted(runs["base"]["tests"].items())
                             if outcome == "pass" and candidate_tests.get(test) != "pass" and test not in failed_tests)
-    return {"schema_version": 1, "verdict": FAIL if FAIL in statuses else REVIEW if REVIEW in statuses else PASS,
+    verdict = FAIL if FAIL in statuses else REVIEW if REVIEW in statuses else PASS
+    validation = task_validation(runs, issues, target, regressions)
+    quality = sum(item.get("rule") == "python-quality" for item in annotations)
+    summary = written_verdict(verdict, results, issues, failed_tests, gaming_notes, quality, info, validation)
+    return {"schema_version": 1, "verdict": verdict, "verdict_summary": summary, "task_validation": validation,
+            "repo_map": info,
             "weight_passing": sum(weight for key, _, weight in AREAS if results[key]["status"] == PASS),
             "commits": commits, "changed_paths": changed, "test_comparisons": comparisons,
             "failed_tests": failed_tests, "annotations": annotations[:MAX_ANNOTATIONS],
@@ -451,6 +643,14 @@ def markdown(report):
 
     lines = [f"# K11 AI Python Code Eval: {report['verdict']}", "", f"Passing area weights: {report['weight_passing']}/100. All five areas must pass.", ""]
     lines.extend(f"- {phase.title()}: `{sha}`" for phase, sha in report["commits"].items())
+    summary = report.get("verdict_summary")
+    if summary:
+        lines.extend(["", "## Verdict", "", f"**{summary['category_label']}.** {safe(summary['text'])}", "",
+                      f"_Confidence:_ {safe(summary['confidence'])}"])
+    if report.get("task_validation"):
+        marks = {"pass": "PASS", "fail": "FAIL", "unverified": "UNVERIFIED", "manual": "MANUAL"}
+        lines.extend(["", "## Task validation", ""])
+        lines.extend(f"- {marks[item['status']]}: {safe(item['check'])}" for item in report["task_validation"])
     for result in report["areas"]:
         lines.extend(["", f"## {result['name']} ({result['weight']}%): {result['status']}", ""])
         lines.extend(f"- {safe(note)}" for note in result["notes"])
@@ -459,6 +659,111 @@ def markdown(report):
     for item in report["test_comparisons"]:
         lines.append("| " + " | ".join(safe(item[key]) for key in ("id", "group", *PHASES)) + " |")
     return "\n".join([*lines, "", f"**Human review:** {report['manual_review']}", ""])
+
+
+HTML_CSS = """
+:root{--pass:#1a7f37;--fail:#cf222e;--review:#9a6700;--muted:#59636e;--line:#d1d9e0;--bg:#f6f8fa}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;color:#1f2328;background:#fff}
+main{max-width:1040px;margin:0 auto;padding:32px 24px 48px}h1{font-size:26px;margin:0 0 4px}h2{font-size:19px;margin:32px 0 12px}
+.sub{color:var(--muted);margin:0 0 20px}.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:600;font-size:13px;color:#fff;vertical-align:middle}
+.PASS{background:var(--pass)}.FAIL,.ERROR{background:var(--fail)}.NEEDS_REVIEW{background:var(--review)}
+.hero{display:flex;gap:24px;align-items:center;flex-wrap:wrap;padding:20px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.hero .big{font-size:30px;font-weight:700}.meter{flex:1;min-width:220px}.bar{height:10px;border-radius:6px;background:#e6eaef;overflow:hidden}
+.bar span{display:block;height:100%;background:var(--pass)}code{font:13px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);padding:1px 5px;border-radius:4px;word-break:break-all}
+.areas{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+.area{border:1px solid var(--line);border-radius:10px;padding:14px 16px;border-top:4px solid var(--line)}
+.area.s-PASS{border-top-color:var(--pass)}.area.s-FAIL{border-top-color:var(--fail)}.area.s-NEEDS_REVIEW{border-top-color:var(--review)}
+.area h3{font-size:15px;margin:0 0 6px;display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.area h3 .badge{flex:none;white-space:nowrap}.area ul{margin:0;padding-left:18px;color:#31373d;font-size:14px;overflow-wrap:anywhere}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{background:var(--bg);font-weight:600}td.num,th.num{text-align:right}.o-pass{color:var(--pass);font-weight:600}
+.o-failure,.o-error,.o-skipped,.o-error-run{color:var(--fail);font-weight:600}.o-unverified{color:var(--muted)}
+.lvl-error{color:var(--fail);font-weight:600}.lvl-warning{color:var(--review);font-weight:600}
+.note{margin-top:28px;padding:14px 16px;border-left:4px solid var(--review);background:#fff8c5;border-radius:6px}
+.verdict{margin-top:20px;padding:4px 20px 16px;border:1px solid var(--line);border-left:6px solid var(--muted);border-radius:10px}
+.verdict.s-PASS{border-left-color:var(--pass)}.verdict.s-FAIL{border-left-color:var(--fail)}
+.verdict.s-NEEDS_REVIEW{border-left-color:var(--review)}.verdict h2{margin-top:14px}.v-pass{color:var(--pass);font-weight:600}.v-fail{color:var(--fail);font-weight:600}
+.v-manual,.v-unverified{color:var(--muted);font-weight:600}
+footer{margin-top:32px;color:var(--muted);font-size:13px}.pk{display:flex;align-items:center;gap:8px}.pk .bar{width:90px}
+"""
+HTML_HEAD = ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'
+             '<meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>'
+             '<style>{css}</style></head><body><main>')
+HTML_FOOT = ('<footer>Generated by K11 AI Python Code Eval. Deterministic scoring from Git objects and trusted test '
+             'evidence; no LLM was used.</footer></main></body></html>\n')
+
+
+def esc(value):
+    return html.escape(str(value), quote=True)
+
+
+def html_page(title, body):
+    return HTML_HEAD.format(title=esc(title), css=HTML_CSS) + body + HTML_FOOT
+
+
+def scorecard_html(report):
+    """Render a self-contained HTML scorecard (no scripts or external assets)."""
+    verdict, weight = report["verdict"], report["weight_passing"]
+    parts = [f'<h1>K11 AI Python Code Eval <span class="badge {esc(verdict)}">{esc(verdict)}</span></h1>',
+             '<p class="sub">Did the patch fix the bug, and did it keep behavior that already worked?</p>',
+             '<section class="hero"><div><div class="big">' + esc(weight) + '/100</div>'
+             '<div class="sub" style="margin:0">passing area weight. All five areas must pass.</div></div>'
+             f'<div class="meter"><div class="bar"><span style="width:{max(0, min(100, int(weight)))}%"></span></div></div>'
+             '<div>' + "".join(f'<div>{esc(phase.title())}: <code>{esc(sha)}</code></div>'
+                               for phase, sha in report["commits"].items()) + '</div></section>',
+             '']
+    summary = report.get("verdict_summary")
+    if summary:
+        parts.append(f'<section class="verdict s-{esc(verdict)}"><h2>Verdict: {esc(summary["category_label"])}</h2>'
+                     f'<p><strong>{esc(summary["outcome"])}.</strong> {esc(summary["reason"].rstrip("."))}.</p>'
+                     + "".join(f"<p>{esc(text)}</p>" for text in (
+                         "Secondary: " + "; ".join(summary["secondary"]) + "." if summary["secondary"] else "",
+                         summary["not_a_defect"]) if text) +
+                     f'<p><strong>Recommendation:</strong> {esc(summary["recommendation"])}</p>'
+                     f'<p class="sub" style="margin:0">Confidence: {esc(summary["confidence"])}</p></section>')
+    parts.append('<h2>Rubric</h2><div class="areas">')
+    for item in report["areas"]:
+        notes = "".join(f"<li>{esc(note)}</li>" for note in item["notes"])
+        parts.append(f'<div class="area s-{esc(item["status"])}"><h3><span>{esc(item["name"])} ({esc(item["weight"])}%)</span>'
+                     f'<span class="badge {esc(item["status"])}">{esc(item["status"])}</span></h3><ul>{notes}</ul></div>')
+    parts.append('</div>')
+    findings = report.get("annotations", [])
+    if findings:
+        parts.append('<h2>Findings</h2><table><tr><th>Level</th><th>Location</th><th>Rule</th><th>Message</th></tr>')
+        for item in findings:
+            where = esc(item.get("path", "")) + (f':{esc(item["line"])}' if item.get("line") else "")
+            parts.append(f'<tr><td class="lvl-{esc(item.get("level", "warning"))}">{esc(item.get("level", "warning"))}</td>'
+                         f'<td><code>{where}</code></td><td>{esc(item.get("rule", ""))}</td><td>{esc(item.get("message", ""))}</td></tr>')
+        parts.append('</table>')
+    if report.get("task_validation"):
+        parts.append('<h2>Task validation</h2><table><tr><th>Check</th><th>Result</th></tr>' + "".join(
+            f'<tr><td>{esc(item["check"])}</td><td class="v-{esc(item["status"])}">{esc(item["status"])}</td></tr>'
+            for item in report["task_validation"]) + '</table>')
+    parts.append('<h2>Required test evidence</h2><table><tr><th>Test</th><th>Group</th>'
+                 + "".join(f"<th>{esc(phase.title())}</th>" for phase in PHASES) + '</tr>')
+    for item in report["test_comparisons"]:
+        cells = "".join(f'<td class="o-{esc(item[phase])}">{esc(item[phase])}</td>' for phase in PHASES)
+        parts.append(f'<tr><td><code>{esc(item["id"])}</code></td><td>{esc(item["group"])}</td>{cells}</tr>')
+    parts.append('</table>')
+    if report.get("failed_tests"):
+        parts.append('<h2>Tests that did not pass on the candidate</h2><ul>'
+                     + "".join(f"<li><code>{esc(test)}</code></li>" for test in report["failed_tests"]) + '</ul>')
+    info = report.get("repo_map")
+    if info:
+        rows = [("Layout", info["layout"]), ("Python files", info["python_files"]), ("Test files", info["test_files"]),
+                ("Requires Python", info["requires_python"] or "not declared")]
+        rows += [(label, ", ".join(info[key]) or "none found") for label, key in (
+            ("Docs", "docs"), ("Packaging", "packaging"), ("Dependencies", "dependencies"), ("Test config", "test_config"),
+            ("conftest.py", "conftest"), ("CI", "ci"), ("Containers", "containers"))]
+        rows.append(("Loosely pinned requirements", info["loose_requirement_pins"]))
+        parts.append('<h2>Repository map</h2><table>' + "".join(
+            f'<tr><th style="width:220px">{esc(label)}</th><td>{esc(value)}</td></tr>' for label, value in rows) + '</table>')
+    if report.get("changed_paths"):
+        parts.append(f'<h2>Changed paths ({len(report["changed_paths"])})</h2><ul>'
+                     + "".join(f"<li><code>{esc(path)}</code></li>" for path in report["changed_paths"][:200]) + '</ul>')
+    parts.append(f'<div class="note"><strong>Human review:</strong> {esc(report["manual_review"])}</div>')
+    return html_page(f"K11 scorecard: {verdict}", "".join(parts))
 
 
 def main():
@@ -474,6 +779,7 @@ def main():
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "scorecard.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         (args.output / "scorecard.md").write_text(markdown(report), encoding="utf-8")
+        (args.output / "scorecard.html").write_text(scorecard_html(report), encoding="utf-8")
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f"AI Python Code Eval could not evaluate: {exc}", file=sys.stderr)
         return 2
