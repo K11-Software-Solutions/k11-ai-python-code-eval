@@ -1,0 +1,81 @@
+name: K11 AI Python Code Eval Evidence Collector
+description: Run a trusted pytest suite in a locked-down Docker container for base, reference and candidate commits.
+branding:
+  icon: package
+  color: green
+inputs:
+  repo:
+    description: Path to the Git repository containing the three commits (full history for those commits).
+    required: true
+  image:
+    description: Trusted test image tag or ID, built from a maintainer-controlled Dockerfile. Resolved to its sha256 ID.
+    required: true
+  base:
+    description: Full baseline commit SHA.
+    required: true
+  reference:
+    description: Full reference fix commit SHA.
+    required: true
+  head:
+    description: Full candidate commit SHA.
+    required: true
+  evidence:
+    description: New or empty trusted directory for the six evidence files, outside the candidate checkout.
+    required: true
+  suite:
+    description: Optional trusted test directory, mounted read-only at /suite. Leave empty if the image already contains the suite.
+    default: ''
+  pytest-args:
+    description: Arguments passed to pytest inside the container (shell-style quoting, never evaluated by a shell).
+    default: /suite
+  env:
+    description: Extra NAME=value lines for the test container, one per line.
+    default: ''
+  memory:
+    description: Memory limit per test run.
+    default: 512m
+  pids-limit:
+    description: Process limit per test run.
+    default: '128'
+  cpus:
+    description: CPU limit per test run.
+    default: '1'
+  timeout:
+    description: Seconds per phase before the container is killed (recorded as exit 124).
+    default: '300'
+outputs:
+  evidence:
+    description: Absolute path of the evidence directory.
+    value: ${{ steps.collect.outputs.evidence }}
+runs:
+  using: composite
+  steps:
+    - name: Collect test evidence
+      id: collect
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        REPO_PATH: ${{ inputs.repo }}
+        IMAGE: ${{ inputs.image }}
+        BASE_SHA: ${{ inputs.base }}
+        REFERENCE_SHA: ${{ inputs.reference }}
+        HEAD_SHA: ${{ inputs.head }}
+        EVIDENCE_PATH: ${{ inputs.evidence }}
+        SUITE_PATH: ${{ inputs.suite }}
+        PYTEST_ARGS: ${{ inputs.pytest-args }}
+        EXTRA_ENV: ${{ inputs.env }}
+        MEMORY: ${{ inputs.memory }}
+        PIDS_LIMIT: ${{ inputs.pids-limit }}
+        CPUS: ${{ inputs.cpus }}
+        PHASE_TIMEOUT: ${{ inputs.timeout }}
+      run: |
+        flags=()
+        if [[ -n "$SUITE_PATH" ]]; then flags+=(--suite "$SUITE_PATH"); fi
+        while IFS= read -r line; do
+          if [[ -n "$line" ]]; then flags+=(--env "$line"); fi
+        done <<< "$EXTRA_ENV"
+        evidence=$(python3 -I "$ACTION_DIR/../collect.py" --repo "$REPO_PATH" --image "$IMAGE" \
+          --base "$BASE_SHA" --reference "$REFERENCE_SHA" --head "$HEAD_SHA" --evidence "$EVIDENCE_PATH" \
+          --pytest-args "$PYTEST_ARGS" --memory "$MEMORY" --pids-limit "$PIDS_LIMIT" --cpus "$CPUS" \
+          --timeout "$PHASE_TIMEOUT" "${flags[@]}")
+        printf 'evidence=%s\n' "$evidence" >> "$GITHUB_OUTPUT"

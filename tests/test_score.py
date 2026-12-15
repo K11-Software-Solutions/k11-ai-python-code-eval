@@ -4,7 +4,7 @@ import json
 import subprocess
 import unittest
 
-from score import EvidenceError, evaluate, markdown, parse_junit, read_run
+from score import EvidenceError, evaluate, markdown, parse_junit, python_findings, read_run
 
 
 IMAGE = "sha256:" + "1" * 64
@@ -124,6 +124,92 @@ class ScoreTests(unittest.TestCase):
         path.write_text(f'<testsuite>{case}{case}</testsuite>', encoding="utf-8")
         with self.assertRaisesRegex(EvidenceError, "Duplicate"):
             parse_junit(path)
+
+    def write_policy(self, **extra):
+        policy = {"version": 1, "fail_to_pass": [TARGET], "pass_to_pass": [KEPT], "allow_changes": ["*.py"], **extra}
+        self.policy.write_text(json.dumps(policy), encoding="utf-8")
+
+    def recommit_candidate(self, source, **files):
+        self.git("switch", "-q", "--detach", self.base)
+        for name, text in files.items():
+            (self.repo / name).write_text(text, encoding="utf-8")
+        self.head = self.commit("candidate", source)
+        self.write_run("candidate", self.head, 0, '', '')
+
+    def test_failed_tests_and_annotations_are_reported(self):
+        self.write_run("candidate", self.head, 1, '', '<failure/>')
+        report = self.report()
+        self.assertEqual(report["failed_tests"], [KEPT])
+        self.recommit_candidate("def f(x=[]):\n    return x\n")
+        report = self.report()
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["annotations"], [{"level": "warning", "path": "model.py", "title": "K11 AI Python Code Eval",
+                                                  "message": "New mutable default argument.", "line": 1}])
+
+    def test_syntax_error_is_annotated_with_its_line(self):
+        self.recommit_candidate("VALUE = 1\nreturn 1\n")
+        error = self.report()["annotations"][0]
+        self.assertEqual((error["level"], error["path"], error["line"]), ("error", "model.py", 2))
+
+    def test_test_environment_detection_fails(self):
+        self.recommit_candidate('import os\nVALUE = 2 if "PYTEST_CURRENT_TEST" in os.environ else 1\n')
+        report = self.report()
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["areas"][3]["status"], "FAIL")
+        self.assertIn("test-environment detection", markdown(report))
+        self.assertTrue(any(a["title"] == "K11 anti-gaming check" for a in report["annotations"]))
+
+    def test_special_cased_constant_needs_review(self):
+        self.recommit_candidate("def convert(minutes):\n    if minutes == 0.5:\n        return 30\n    return minutes\n")
+        report = self.report()
+        self.assertEqual(report["verdict"], "NEEDS_REVIEW")
+        self.assertIn("special-cased input", markdown(report))
+
+    def test_hard_coded_test_literal_needs_review_unless_reference_uses_it(self):
+        self.git("switch", "-q", "--detach", self.base)
+        (self.repo / "test_model.py").write_text('def test_target():\n    assert answer() == "forty-two"\n', encoding="utf-8")
+        self.base = self.commit("base with test", "VALUE = 0\n")
+        self.reference = self.commit("reference", "VALUE = 2\n")
+        self.write_run("base", self.base, 1, '<failure/>', '')
+        self.write_run("reference", self.reference, 0, '', '')
+        self.git("switch", "-q", "--detach", self.base)
+        self.head = self.commit("candidate", 'def answer():\n    return "forty-two"\n')
+        self.write_run("candidate", self.head, 0, '', '')
+        report = self.report()
+        self.assertEqual(report["verdict"], "NEEDS_REVIEW")
+        self.assertIn("also appears in the tests", markdown(report))
+        self.write_policy(anti_gaming="advisory")
+        report = self.report()
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertIn("advisory", markdown(report))
+        self.write_policy(anti_gaming="off")
+        self.assertNotIn("Anti-gaming", markdown(self.report()))
+
+    def test_excess_churn_needs_review(self):
+        self.recommit_candidate("VALUE = 1\n" + "".join(f"X{i} = {i}\n" for i in range(10)))
+        self.assertEqual(self.report()["verdict"], "NEEDS_REVIEW")
+        self.write_policy(max_churn_ratio=None)
+        self.assertEqual(self.report()["verdict"], "PASS")
+
+    def test_existing_findings_are_not_reported_again(self):
+        source = b"def f(x=[]):\n    return x\n"
+        self.assertEqual(len(python_findings(source)), 1)
+        self.git("switch", "-q", "--detach", self.base)
+        self.base = self.commit("base with finding", source.decode())
+        self.reference = self.commit("reference", source.decode() + "VALUE = 2\n")
+        self.write_run("base", self.base, 1, '<failure/>', '')
+        self.write_run("reference", self.reference, 0, '', '')
+        self.git("switch", "-q", "--detach", self.base)
+        self.head = self.commit("candidate", source.decode() + "VALUE = 1\n")
+        self.write_run("candidate", self.head, 0, '', '')
+        report = self.report()
+        self.assertEqual(report["annotations"], [])
+        self.assertEqual(report["verdict"], "PASS")
+
+    def test_invalid_anti_gaming_mode_is_rejected(self):
+        self.write_policy(anti_gaming="sometimes")
+        with self.assertRaisesRegex(EvidenceError, "anti_gaming"):
+            self.report()
 
 
 if __name__ == "__main__":

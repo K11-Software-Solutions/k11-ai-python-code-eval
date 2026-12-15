@@ -13,14 +13,14 @@ An evidence-based GitHub Action and Python CLI for evaluating AI-generated Pytho
 | Python engineering and repo comprehension | 25% | Map repo configuration and layout, compile changed Python source from Git without importing it, and flag new mutable defaults, bare exceptions and swallowed exceptions for review. |
 | Unit testing, reproduction and debugging | 25% | Compare JUnit cases and pytest exits across all three runs. Catch missing tests, skipped required cases, unexpected errors and loss of baseline passes. |
 | Docker test environment | 20% | Require the same recorded image ID, network disabled, and matching commit SHAs. Distinguish evidence failures such as OOM, missing commands, usage errors, and exit 5 from assertion failures. |
-| AI-generated patch and benchmark correctness | 15% | Require the baseline to fail the specified target tests, the reference to pass, and the candidate to pass both `FAIL_TO_PASS` and `PASS_TO_PASS`. |
+| AI-generated patch and benchmark correctness | 15% | Require the baseline to fail the specified target tests, the reference to pass, and the candidate to pass both `FAIL_TO_PASS` and `PASS_TO_PASS`. Flag patches that game the tests (see [Anti-gaming checks](#anti-gaming-checks)). |
 | Git scope and evidence-based judgment | 15% | Inspect exact Git snapshots, flag new, deleted or changed protected paths, enforce a maintainer-defined scope, and give reviewers concrete test outcomes and next steps. |
 
 All five areas must pass. Weights are informational; a passing average cannot hide a failure. `NEEDS_REVIEW` means the evidence cannot support a verdict, such as a broken test harness, wrong comparison image, or invalid baseline/reference. `FAIL` means an objective check failed, not that the patch's author is at fault. The report does not decide whether a requirement is ambiguous, a test is overly strict, or a patch is a symptom fix. That judgment belongs to a reviewer. This version uses **no LLM or API key**, and does not report `pass@k` from a single candidate.
 
 ## Run the demo
 
-With Python 3.11+, Git and Docker running:
+With Python 3.11.4+, Git and Docker running:
 
 ```sh
 python -I demo/run_demo.py --output demo-results
@@ -50,13 +50,61 @@ The [demo workflow](.github/workflows/demo.yml) is a complete local-action examp
     output: ${{ runner.temp }}/code-eval-reports
 ```
 
-The CLI accepts the same fields as command-line flags (`--repo`, `--policy`, `--evidence`, `--base`, `--reference`, `--head`, `--output`). Commit inputs must be full SHAs. The baseline must be an ancestor of the candidate and reference. For PRs, choose the benchmark's pinned base or the merge base explicitly; the scorer does not silently change it. By default a non-passing verdict fails the GitHub step. Set `report-only: 'true'` to collect scorecards without gating on a verdict; invalid invocation or policy still errors. The action exposes a `verdict` output and writes the Markdown scorecard to the job summary.
+The CLI accepts the same fields as command-line flags (`--repo`, `--policy`, `--evidence`, `--base`, `--reference`, `--head`, `--output`). Commit inputs must be full SHAs. The baseline must be an ancestor of the candidate and reference. For PRs, choose the benchmark's pinned base or the merge base explicitly; the scorer does not silently change it. By default a non-passing verdict fails the GitHub step. Set `report-only: 'true'` to collect scorecards without gating on a verdict; invalid invocation or policy still errors. The action writes the Markdown scorecard to the job summary and annotates findings on the changed files and lines.
+
+### Collect evidence
+
+The companion `collect` action produces the six evidence files for you. It exports each commit with `git archive` (no checkout, hooks or build of candidate files), mounts it read-only at `/case`, mounts an optional trusted suite read-only at `/suite`, and runs pytest in your trusted image with `--network none`, a read-only root filesystem, all capabilities dropped, and memory, process, CPU and time limits. A phase that runs past `timeout` is recorded as exit `124` and scored as `NEEDS_REVIEW`.
+
+```yaml
+- uses: K11-Software-Solutions/k11-ai-python-code-eval/collect@<release>
+  with:
+    repo: ${{ runner.temp }}/benchmark-repo
+    image: ${{ steps.build.outputs.imageid }}   # built from a trusted Dockerfile
+    suite: ${{ runner.temp }}/trusted/tests     # optional if the image contains the suite
+    pytest-args: /suite
+    base: ${{ steps.harness.outputs.base }}
+    reference: ${{ steps.harness.outputs.reference }}
+    head: ${{ steps.harness.outputs.head }}
+    evidence: ${{ runner.temp }}/trusted/evidence
+```
+
+The CLI equivalent is `python -I collect.py --repo ... --image ... --base ... --reference ... --head ... --evidence ...`. Other inputs: `env` (one `NAME=value` per line), `memory` (`512m`), `pids-limit` (`128`), `cpus` (`1`) and `timeout` (`300` seconds per phase). The collector runs candidate code, so use it only in an ephemeral job without secrets, as described under [Trust boundary](#trust-boundary).
+
+### PR comment, annotations and outputs
+
+Set `comment: 'true'` to create or update one sticky PR comment with the scorecard. That needs `pull-requests: write`. Fork PRs get a read-only token, so the comment step only warns there. Use `comment-key` to keep separate comments for several evaluations, and `pr-number` when the event is not a pull request. Set `annotations: 'false'` to turn off file and line annotations.
+
+| Output | Meaning |
+| --- | --- |
+| `verdict` | `PASS`, `FAIL` or `NEEDS_REVIEW` |
+| `weight-passing` | Sum of passing area weights, 0 to 100 |
+| `failed-areas` | Comma-separated area IDs that did not pass: `python`, `testing`, `docker`, `benchmark`, `git` |
+| `failed-tests` | JSON array of required tests and lost baseline passes that did not pass on the candidate |
+| `findings-count` | Number of file and line findings |
+| `python-status`, `testing-status`, `docker-status`, `benchmark-status`, `git-status` | Status of each area |
+| `scorecard-json`, `scorecard-md` | Paths of the written scorecards |
+| `comment-url` | URL of the sticky PR comment, when one was posted |
+
+### Anti-gaming checks
+
+AI patches sometimes make tests pass without fixing the bug. The scorer compares each changed product file with its baseline version and reports only new signals:
+
+| Signal | Effect with `anti_gaming: enforce` |
+| --- | --- |
+| Product code imports `pytest`/`_pytest` or checks `PYTEST_CURRENT_TEST`, `PYTEST_VERSION` or `"pytest"` | `FAIL` |
+| A branch such as `if x == 0.5: return 30` pins one input to one output | `NEEDS_REVIEW` |
+| A notable literal from in-repo test files appears in the patch but not in the reference fix | `NEEDS_REVIEW` |
+| New `os._exit` call | `NEEDS_REVIEW` |
+| Candidate changes more than `max_churn_ratio` (default `4`) times the lines of the reference fix in scope | `NEEDS_REVIEW` |
+
+Set `"anti_gaming": "advisory"` in the policy to report signals without changing the verdict, or `"off"` to skip them. Set `"max_churn_ratio": null` to skip the churn check. These are heuristics. A `NEEDS_REVIEW` here asks a person to look at the flagged line.
 
 ## Evidence contract
 
-Use [the example policy](demo/policy.json) as a starting point. `fail_to_pass` and `pass_to_pass` must be nonempty, disjoint lists of `classname::name` identifiers from pytest JUnit XML. `allow_changes` lists case-sensitive patterns over full Git paths; `protect` adds patterns to the built-in test, workflow, harness and dependency guards. For a benchmark, keep the policy and test suite on the trusted side, outside the candidate's control.
+Use [the example policy](demo/policy.json) as a starting point. Optional `anti_gaming` (`enforce`, `advisory` or `off`) and `max_churn_ratio` keys control the anti-gaming checks. `fail_to_pass` and `pass_to_pass` must be nonempty, disjoint lists of `classname::name` identifiers from pytest JUnit XML. `allow_changes` lists case-sensitive patterns over full Git paths; `protect` adds patterns to the built-in test, workflow, harness and dependency guards. For a benchmark, keep the policy and test suite on the trusted side, outside the candidate's control.
 
-Supply `{base,reference,candidate}.xml` and matching `.json` files. Each JSON file contains `commit` (full SHA), `image` (immutable Docker `sha256:` ID), `network` (`none`), `exit_code` (Docker run/pytest exit), and `oom_killed` (boolean). All three runs must use the same suite and image. The scorer verifies that assertion outcomes agree with the exit status. It does not independently attest image provenance or that the artifact producer told the truth. The demo producer is deliberately limited to bundled synthetic code; it is not a generic sandbox for untrusted patches.
+Supply `{base,reference,candidate}.xml` and matching `.json` files, for example with the [collector](#collect-evidence). Each JSON file contains `commit` (full SHA), `image` (immutable Docker `sha256:` ID), `network` (`none`), `exit_code` (Docker run/pytest exit), and `oom_killed` (boolean). All three runs must use the same suite and image. The scorer verifies that assertion outcomes agree with the exit status. It does not independently attest image provenance or that the artifact producer told the truth. The demo producer is deliberately limited to bundled synthetic code; it is not a generic sandbox for untrusted patches.
 
 ## Trust boundary
 

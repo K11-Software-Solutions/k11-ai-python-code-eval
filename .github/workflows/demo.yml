@@ -2,6 +2,7 @@ name: Test K11 AI Python Code Eval
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
@@ -41,10 +42,47 @@ jobs:
           head: ${{ steps.benchmark.outputs.regression }}
           output: ${{ runner.temp }}/k11-demo/action-regression
           report-only: 'true'
-      - name: Check regression verdict
+      - name: Check regression verdict and outputs
         env:
           VERDICT: ${{ steps.regression.outputs.verdict }}
-        run: test "$VERDICT" = FAIL
+          FAILED_AREAS: ${{ steps.regression.outputs.failed-areas }}
+          FAILED_TESTS: ${{ steps.regression.outputs.failed-tests }}
+          TESTING: ${{ steps.regression.outputs.testing-status }}
+        run: |
+          test "$VERDICT" = FAIL
+          test "$FAILED_AREAS" = testing,benchmark
+          test "$TESTING" = FAIL
+          test "$FAILED_TESTS" = '["test_units::test_zero_minutes"]'
+      - name: Read demo image ID
+        id: image
+        run: printf 'id=%s\n' "$(cat "$RUNNER_TEMP/k11-demo/image-id.txt")" >> "$GITHUB_OUTPUT"
+      - name: Collect evidence with the collector action
+        uses: ./collect
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          image: ${{ steps.image.outputs.id }}
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          head: ${{ steps.benchmark.outputs.good }}
+          evidence: ${{ runner.temp }}/k11-demo/collected
+          pytest-args: /suite/test_units.py
+          memory: 256m
+          timeout: '60'
+      - uses: ./
+        id: collected
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          policy: demo/policy.json
+          evidence: ${{ runner.temp }}/k11-demo/collected
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          head: ${{ steps.benchmark.outputs.good }}
+          output: ${{ runner.temp }}/k11-demo/action-collected
+      - name: Check collected verdict
+        env:
+          VERDICT: ${{ steps.collected.outputs.verdict }}
+          WEIGHT: ${{ steps.collected.outputs.weight-passing }}
+        run: test "$VERDICT" = PASS && test "$WEIGHT" = 100
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

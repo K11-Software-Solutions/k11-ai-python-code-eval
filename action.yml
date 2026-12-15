@@ -28,10 +28,61 @@ inputs:
   report-only:
     description: Set true to publish the verdict without gating the job.
     default: 'false'
+  annotations:
+    description: Set false to skip inline file/line annotations for findings.
+    default: 'true'
+  comment:
+    description: Set true to create or update one sticky PR comment with the scorecard. Needs pull-requests write permission.
+    default: 'false'
+  comment-key:
+    description: Distinguishes sticky comments when several evaluations report on the same PR.
+    default: default
+  pr-number:
+    description: PR to comment on. Defaults to the pull request in the triggering event.
+    default: ''
+  github-token:
+    description: Token used only for the PR comment.
+    default: ${{ github.token }}
 outputs:
   verdict:
     description: PASS, FAIL or NEEDS_REVIEW when a scorecard was produced.
     value: ${{ steps.score.outputs.verdict }}
+  weight-passing:
+    description: Sum of passing area weights, 0 to 100.
+    value: ${{ steps.score.outputs.weight-passing }}
+  failed-areas:
+    description: Comma-separated IDs of areas that did not pass (python, testing, docker, benchmark, git).
+    value: ${{ steps.score.outputs.failed-areas }}
+  failed-tests:
+    description: JSON array of required tests and baseline passes that did not pass on the candidate.
+    value: ${{ steps.score.outputs.failed-tests }}
+  findings-count:
+    description: Number of file/line findings (annotations) in the scorecard.
+    value: ${{ steps.score.outputs.findings-count }}
+  python-status:
+    description: Status of the Python engineering area.
+    value: ${{ steps.score.outputs.python-status }}
+  testing-status:
+    description: Status of the unit testing area.
+    value: ${{ steps.score.outputs.testing-status }}
+  docker-status:
+    description: Status of the Docker environment area.
+    value: ${{ steps.score.outputs.docker-status }}
+  benchmark-status:
+    description: Status of the patch and benchmark correctness area, including anti-gaming checks.
+    value: ${{ steps.score.outputs.benchmark-status }}
+  git-status:
+    description: Status of the Git scope area.
+    value: ${{ steps.score.outputs.git-status }}
+  scorecard-json:
+    description: Path of scorecard.json.
+    value: ${{ steps.score.outputs.scorecard-json }}
+  scorecard-md:
+    description: Path of scorecard.md.
+    value: ${{ steps.score.outputs.scorecard-md }}
+  comment-url:
+    description: URL of the sticky PR comment, when one was posted.
+    value: ${{ steps.score.outputs.comment-url }}
 runs:
   using: composite
   steps:
@@ -48,17 +99,27 @@ runs:
         HEAD_SHA: ${{ inputs.head }}
         REPORT_PATH: ${{ inputs.output }}
         REPORT_ONLY: ${{ inputs.report-only }}
+        ANNOTATIONS: ${{ inputs.annotations }}
+        COMMENT: ${{ inputs.comment }}
+        COMMENT_KEY: ${{ inputs.comment-key }}
+        PR_NUMBER: ${{ inputs.pr-number }}
+        K11_TOKEN: ${{ inputs.github-token }}
       run: |
         flags=()
         if [[ "$REPORT_ONLY" == true ]]; then flags+=(--report-only); fi
         rc=0
-        verdict=$(python3 -I "$ACTION_DIR/score.py" --repo "$REPO_PATH" --policy "$POLICY_PATH" \
+        verdict=$(env -u K11_TOKEN python3 -I "$ACTION_DIR/score.py" --repo "$REPO_PATH" --policy "$POLICY_PATH" \
           --evidence "$EVIDENCE_PATH" --base "$BASE_SHA" --reference "$REFERENCE_SHA" \
           --head "$HEAD_SHA" --output "$REPORT_PATH" "${flags[@]}") || rc=$?
         case "$verdict" in
           PASS|FAIL|NEEDS_REVIEW)
             printf 'verdict=%s\n' "$verdict" >> "$GITHUB_OUTPUT"
             cat -- "$REPORT_PATH/scorecard.md" >> "$GITHUB_STEP_SUMMARY"
+            publish=(--scorecard "$REPORT_PATH" --comment-key "$COMMENT_KEY" --pr-number "$PR_NUMBER")
+            if [[ "$ANNOTATIONS" != false ]]; then publish+=(--annotations); fi
+            if [[ "$COMMENT" == true ]]; then publish+=(--comment); fi
+            GITHUB_TOKEN="$K11_TOKEN" python3 -I "$ACTION_DIR/publish.py" "${publish[@]}" \
+              || echo "::warning title=K11 AI Python Code Eval::Could not publish outputs, annotations or the PR comment."
             ;;
         esac
         exit "$rc"
