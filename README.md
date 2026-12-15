@@ -2,6 +2,8 @@
 
 An evidence-based GitHub Action and Python CLI for evaluating AI-generated Python patches. It compares a baseline, a known-good reference fix, and a candidate against the same tests. The candidate can be written by a person or a model; the tool does not try to identify its author.
 
+**Start here:** [User manual](docs/user-manual.md) | [GitHub Marketplace](https://github.com/marketplace/actions/k11-ai-python-code-eval)
+
 **Sample reports:** [Passing patch](samples/good/scorecard.md), [regression caught](samples/regression/scorecard.md), [Docker error triaged](samples/environment-error/scorecard.md), [all Markdown and JSON samples](samples/README.md).
 
 ## Five-area rubric
