@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/K11-Software-Solutions/k11-ai-python-code-eval/blob/main/k11_eval/schemas/manifest-v1.schema.json",
+  "title": "K11 evidence manifest (manifest.json)",
+  "type": "object",
+  "required": [
+    "version",
+    "files"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "generator": {
+      "type": "string"
+    },
+    "collector_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "created_at": {
+      "type": "string"
+    },
+    "image": {
+      "type": "string"
+    },
+    "commits": {
+      "type": "object"
+    },
+    "options": {
+      "type": "object"
+    },
+    "github": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "files": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    }
+  }
+}

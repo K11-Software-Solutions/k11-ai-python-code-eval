@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/K11-Software-Solutions/k11-ai-python-code-eval/blob/main/k11_eval/schemas/policy-v1.schema.json",
+  "title": "K11 benchmark policy",
+  "type": "object",
+  "required": [
+    "version",
+    "fail_to_pass",
+    "pass_to_pass",
+    "allow_changes"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "fail_to_pass": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "uniqueItems": true,
+      "minItems": 1,
+      "description": "classname::name JUnit IDs that must fail on base and pass on reference and candidate."
+    },
+    "pass_to_pass": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "uniqueItems": true,
+      "minItems": 1,
+      "description": "JUnit IDs that must keep passing."
+    },
+    "holdout": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "uniqueItems": true,
+      "minItems": 0,
+      "description": "Like fail_to_pass, but kept out of the model's prompt; failing only these is a partial fix."
+    },
+    "allow_changes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "uniqueItems": true,
+      "minItems": 1,
+      "description": "Path patterns the patch may change."
+    },
+    "protect": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "uniqueItems": true,
+      "minItems": 0,
+      "description": "Extra protected path patterns."
+    },
+    "anti_gaming": {
+      "enum": [
+        "enforce",
+        "advisory",
+        "off"
+      ]
+    },
+    "static_checks": {
+      "enum": [
+        "enforce",
+        "advisory",
+        "off"
+      ]
+    },
+    "api_checks": {
+      "enum": [
+        "enforce",
+        "advisory",
+        "off"
+      ]
+    },
+    "max_churn_ratio": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 1
+    },
+    "require_manifest": {
+      "type": "boolean"
+    },
+    "performance": {
+      "type": "object",
+      "required": [
+        "tests"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tests": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "max_slowdown": {
+          "type": "number",
+          "exclusiveMinimum": 1
+        },
+        "min_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 60
+        },
+        "mode": {
+          "enum": [
+            "enforce",
+            "advisory"
+          ]
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "uniqueItems": true,
+      "minItems": 0,
+      "description": "Names of installed plugin checks to run (see k11_eval.plugins)."
+    },
+    "check_settings": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object"
+      },
+      "description": "Settings per check name, passed to the check."
+    }
+  }
+}

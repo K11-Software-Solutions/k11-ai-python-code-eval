@@ -26,11 +26,13 @@ An evidence-based GitHub Action and Python CLI for evaluating AI-generated Pytho
 
 | Component | Use it to | CLI |
 | --- | --- | --- |
-| `K11-Software-Solutions/k11-ai-python-code-eval` | Score one candidate and gate or report on it | `score.py`, `publish.py` |
-| `K11-Software-Solutions/k11-ai-python-code-eval/collect` | Produce trusted evidence for base, reference and one or many candidates | `collect.py` |
-| `K11-Software-Solutions/k11-ai-python-code-eval/batch` | Score many candidates and report pass@k per model | `batch.py` |
+| `K11-Software-Solutions/k11-ai-python-code-eval` | Score one candidate and gate or report on it | `k11-eval score`, `k11-eval publish` |
+| `K11-Software-Solutions/k11-ai-python-code-eval/collect` | Produce trusted evidence for base, reference and one or many candidates | `k11-eval collect` |
+| `K11-Software-Solutions/k11-ai-python-code-eval/batch` | Score many candidates and report pass@k per model | `k11-eval batch` |
 | [`dataset/`](dataset/README.md) | Bundled tasks and a runner that scores model patches across all of them | `dataset/k11_dataset.py`, `dataset/generate.py` |
-| `llm-judge` input of the scoring action | Add an advisory Claude review to the scorecard | `judge.py` |
+| `llm-judge` input of the scoring action | Add an advisory Claude review to the scorecard | `k11-eval judge` |
+
+The code is the [`k11_eval`](k11_eval/) Python package. Without installing it, `python -I score.py`, `collect.py`, `batch.py`, `publish.py` and `judge.py` in a checkout run the same commands. See [Install the CLI, plugins and schemas](#install-the-cli-plugins-and-schemas).
 
 Replace `<release>` in the examples below with a release tag, or pin a full commit SHA in shared workflows.
 
@@ -124,7 +126,7 @@ steps:
       category: k11-ai-python-code-eval
 ```
 
-Commit inputs must be full SHAs, and the baseline must be an ancestor of the reference and the candidate. For PRs, choose the benchmark's pinned base or the merge base explicitly; the scorer does not change it. By default a non-passing verdict fails the step. With `report-only: 'true'`, it still writes scorecards but does not fail on a verdict; an invalid invocation or policy still errors. The CLIs take the same fields as flags, for example `python -I score.py --repo ... --policy ... --evidence ... --base ... --reference ... --head ... --output ...`.
+Commit inputs must be full SHAs, and the baseline must be an ancestor of the reference and the candidate. For PRs, choose the benchmark's pinned base or the merge base explicitly; the scorer does not change it. By default a non-passing verdict fails the step. With `report-only: 'true'`, it still writes scorecards but does not fail on a verdict; an invalid invocation or policy still errors. The CLIs take the same fields as flags, for example `k11-eval score --repo ... --policy ... --evidence ... --base ... --reference ... --head ... --output ...` (or `python -I score.py ...` in a checkout).
 
 ### Scoring action inputs
 
@@ -225,7 +227,7 @@ These are optional collector modes. The scorer uses their evidence automatically
 | `order-checks: 'true'` with `policy` | The candidate suite in reverse order, and each required test alone (up to `isolate-limit`) | A test whose outcome changes in reverse order or alone is reported as order-dependent. For a required test this is `NEEDS_REVIEW` |
 | `static-checks: 'true'` | `ruff check` and `mypy` from the test image on changed Python files, for base and candidate, with the repository's own configuration | Errors that are new on the candidate fail the Python area and are annotated on their lines. A tool missing from the image is noted and skipped |
 
-Order checks use a small trusted pytest plugin, [`pytest_plugin/k11_order.py`](pytest_plugin/k11_order.py), that the collector mounts read-only. It reverses the collected tests or selects one test by its JUnit ID. Install `ruff` and `mypy` in the test image to enable static checks; the [demo image](demo/Dockerfile) pins both.
+Order checks use a small trusted pytest plugin, [`k11_eval/pytest_plugin/k11_order.py`](k11_eval/pytest_plugin/k11_order.py), that the collector mounts read-only. It reverses the collected tests or selects one test by its JUnit ID. Install `ruff` and `mypy` in the test image to enable static checks; the [demo image](demo/Dockerfile) pins both.
 
 ## Efficiency: performance check and hints
 
@@ -255,7 +257,7 @@ Hints are `notice` annotations (rule `k11/python-performance`) and secondary fin
 
 Models often call a function that sounds right but does not exist, or fix only the example in the issue. Both are caught deterministically.
 
-**Hallucinated APIs.** With `api-checks: 'true'`, the collector runs a small trusted probe, [`pytest_plugin/k11_api_probe.py`](pytest_plugin/k11_api_probe.py), inside the same locked-down image on the changed Python files of base and candidate. It imports the modules each file imports and reports:
+**Hallucinated APIs.** With `api-checks: 'true'`, the collector runs a small trusted probe, [`k11_eval/pytest_plugin/k11_api_probe.py`](k11_eval/pytest_plugin/k11_api_probe.py), inside the same locked-down image on the changed Python files of base and candidate. It imports the modules each file imports and reports:
 
 | Finding | Example |
 | --- | --- |
@@ -387,7 +389,64 @@ The review is advisory:
 - Diff content is marked as data, so instructions planted in the candidate are not followed.
 - Refusal fallbacks stay off, so the review is always credited to the model named.
 
-Locally: `python -I judge.py --scorecard out --repo repo --issue issue.md` with `anthropic` installed and `ANTHROPIC_API_KEY` set.
+Locally: `k11-eval judge --scorecard out --repo repo --issue issue.md` with `pip install "k11-eval[judge]"` and `ANTHROPIC_API_KEY` set.
+
+## Install the CLI, plugins and schemas
+
+The Actions need nothing installed. To run the same tools elsewhere, install the package (Python 3.11 or later):
+
+```bash
+pip install k11-eval                # or, before the first PyPI release: pip install ./k11-ai-python-code-eval
+pip install "k11-eval[judge]"       # adds the pinned anthropic SDK for k11-eval judge
+pip install "k11-eval[schema]"      # adds jsonschema for k11-eval validate
+```
+
+| Command | Does |
+| --- | --- |
+| `k11-eval collect`, `score`, `batch`, `publish`, `judge` | The same tools as the Actions, with the same flags (`k11-eval score --help`) |
+| `k11-eval schema NAME` | Prints a JSON Schema: `policy`, `run`, `manifest`, `apply`, `candidates` or `scorecard` |
+| `k11-eval validate NAME FILE` | Checks a file against its schema, for example `k11-eval validate policy policy.json` |
+| `k11-eval plugins` | Lists the installed runners and checks |
+| `k11-eval version` | Prints the version |
+
+`python -m k11_eval` works the same way.
+
+### Plugins: checks and runners
+
+Other packages can add test runners and scorecard checks through [entry points](https://packaging.python.org/en/latest/specifications/entry-points/):
+
+```toml
+[project.entry-points."k11_eval.checks"]
+license-headers = "my_package.k11:LicenseHeaders"
+
+[project.entry-points."k11_eval.runners"]
+cargo = "my_package.k11:CARGO"
+```
+
+A check subclasses `k11_eval.plugins.Check`, sets `name`, and returns a `CheckResult` from `run(context)`. The context has the repository path, evidence directory, policy, the three commit SHAs, the changed paths, the parsed test runs, the five areas as scored so far, and the check's own `check_settings`. A result names one area and can add notes, annotations, a short finding for the written verdict and structured `details` (stored under `checks` in the scorecard). It can set the area to `NEEDS_REVIEW` or `FAIL`, but never make it more lenient.
+
+```python
+from k11_eval.plugins import Check, CheckResult
+
+class LicenseHeaders(Check):
+    name = "license-headers"
+
+    def run(self, context):
+        prefix = context.settings.get("prefix", "# SPDX").encode()
+        missing = [path for path in context.changed if path.endswith(".py")
+                   and not (context.read_file("candidate", path) or prefix).startswith(prefix)]
+        if missing:
+            return CheckResult("python", "NEEDS_REVIEW", notes=[f"No license header: {p}" for p in missing])
+        return None
+```
+
+Installing a package never changes a verdict by itself: a third-party check runs only when the policy lists it in `checks`. If a listed check is missing, crashes or returns an invalid result, the benchmark area becomes `NEEDS_REVIEW` and the note says why. Use `context.read_file(phase, path)` to read a file at the `base`, `reference` or `candidate` commit from Git objects; the scorer never checks out or runs the candidate, and a check should not either.
+
+A runner is a `k11_eval.plugins.Runner`: a POSIX shell script run in `/case` inside the locked-down container, default arguments, extra environment variables, the `/tmp` tmpfs options and an optional `convert(stdout, suite)` function that returns JUnit XML. The built-in `pytest`, `go`, `jest` and `command` runners use the same interface; see [`k11_eval/collect.py`](k11_eval/collect.py). Installed runners appear in `k11-eval collect --runner`.
+
+### File formats and versions
+
+Every file the tools read or write has a versioned [JSON Schema](k11_eval/schemas/) (draft 2020-12): the policy, run records, the evidence manifest, the patch record, the candidates manifest and the scorecard. A breaking change to a format gets a new schema version. The project follows [semantic versioning](https://semver.org/) and records changes in the [changelog](CHANGELOG.md). Pin a release tag or commit SHA in shared workflows, or use the floating `v0` tag, which the release workflow moves to each new 0.x release.
 
 ## Policy reference
 
@@ -406,6 +465,8 @@ Start from [the example policy](demo/policy.json). Keep the policy and test suit
 | `static_checks` | no | `enforce` (default: new ruff or mypy errors fail the Python area), `advisory` or `off` |
 | `api_checks` | no | `enforce` (default: imports, attributes or keywords that do not exist fail the Python area), `advisory` or `off` |
 | `require_manifest` | no | `true` to require the collector's `manifest.json` (default `false`; a manifest that is present is always checked) |
+| `checks` | no | List of [plugin check](#plugins-checks-and-runners) names to run. A name that is not installed makes the verdict `NEEDS_REVIEW` |
+| `check_settings` | no | Object mapping a check name to its settings object |
 | `performance` | no | Object: `tests` (JUnit IDs to time), `max_slowdown` (number above 1, default `3`), `min_seconds` (default `0.01`) and `mode` (`enforce`, the default, makes a large slowdown `NEEDS_REVIEW`; `advisory` only notes it). See [Efficiency](#efficiency-performance-check-and-hints) |
 
 ## Evidence contract

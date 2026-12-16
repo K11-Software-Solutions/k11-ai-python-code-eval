@@ -1,7 +1,6 @@
 """Build the bundled synthetic harness and produce example scorecards."""
 
 import argparse
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -36,10 +35,9 @@ def commit(repo, label, code):
 
 
 def load_collector():
-    spec = importlib.util.spec_from_file_location("k11_collect", HERE.parent / "collect.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    sys.path.insert(0, str(HERE.parent))
+    from k11_eval import collect
+    return collect
 
 
 def capture(collector, repo, image, directory, phase, sha, broken_import=False, suite="/suite/test_units.py", api=False):

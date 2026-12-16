@@ -10,7 +10,6 @@ to the task's base is scored FAIL with error_class "patch_did_not_apply", so it 
 """
 
 import argparse
-import importlib.util
 import json
 from pathlib import Path
 import re
@@ -30,15 +29,9 @@ GIT = ["-c", "user.name=K11 Dataset", "-c", "user.email=dataset@example.invalid"
        "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null"]
 
 
-def load(name, filename):
-    spec = importlib.util.spec_from_file_location(name, ROOT / filename)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+sys.path.insert(0, str(ROOT))
+from k11_eval import batch, score  # noqa: E402
 
-
-score = load("k11_score", "score.py")
-batch = load("k11_batch", "batch.py")
 require = score.require
 
 

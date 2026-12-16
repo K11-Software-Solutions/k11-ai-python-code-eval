@@ -17,7 +17,8 @@ K11 AI Python Code Eval asks two questions about a Python patch: **Did it fix th
 - [11. Compare models with pass@k](#11-compare-models-with-passk)
 - [12. Use the bundled dataset and the public leaderboard](#12-use-the-bundled-dataset-and-the-public-leaderboard)
 - [13. Make the check required](#13-make-the-check-required)
-- [14. Troubleshooting](#14-troubleshooting)
+- [14. Install the CLI and extend it](#14-install-the-cli-and-extend-it)
+- [15. Troubleshooting](#15-troubleshooting)
 
 ## 1. First Run
 
@@ -282,7 +283,32 @@ To compare models without building your own tasks, use [`dataset/`](../dataset/R
 
 The action sets the check outcome. Your repository rules decide whether it blocks a merge. The `batch` action never gates a job; use it for reports.
 
-## 14. Troubleshooting
+## 14. Install the CLI and Extend It
+
+The Actions need nothing installed. To score on your own machine or in another CI system, install the package with Python 3.11 or later:
+
+```bash
+pip install k11-eval            # before the first PyPI release: pip install ./k11-ai-python-code-eval
+k11-eval version
+k11-eval score --help
+```
+
+Every Action has a matching command: `k11-eval collect`, `score`, `batch`, `publish` and `judge` (install `"k11-eval[judge]"` for the Claude review). In a checkout, `python -I score.py` and the other top-level scripts still work.
+
+**Check your files before a run.** Install `"k11-eval[schema]"`, then run `k11-eval validate policy policy.json`. It names any missing key, wrong type or unknown key, which catches typos such as `pass_to_passs` before a long Docker run. `k11-eval schema scorecard` prints the scorecard format for tools that read the JSON.
+
+**Add your own checks.** Write a small package with a class that subclasses `k11_eval.plugins.Check` and register it under the `k11_eval.checks` entry point (the [README](../README.md#plugins-checks-and-runners) has a complete example). Then turn it on per task:
+
+```json
+{"version": 1, "fail_to_pass": ["..."], "pass_to_pass": ["..."], "allow_changes": ["src/*.py"],
+ "checks": ["license-headers"], "check_settings": {"license-headers": {"prefix": "# SPDX"}}}
+```
+
+A check can only make an area stricter. If the policy lists a check that is not installed, or the check crashes, the verdict is `NEEDS_REVIEW` with a note saying which check and why, so a missing plugin never passes silently. Run `k11-eval plugins` to see what is installed. Runners for other test tools work the same way under `k11_eval.runners`.
+
+**Versions.** Releases follow semantic versioning and are listed in the [changelog](../CHANGELOG.md). Use a release tag or full commit SHA in shared workflows; the floating `v0` tag follows the newest 0.x release.
+
+## 15. Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
@@ -312,4 +338,6 @@ The action sets the check outcome. Your repository rules decide whether it block
 | No PR comment | Grant `pull-requests: write`. Fork PRs get a read-only token, so post from a trusted workflow instead. |
 | No SARIF alerts | Grant `security-events: write` to the upload step and check that `sarif` points inside a directory the job can read. |
 | Check is red but the PR can still merge | Check report-only mode, any `continue-on-error`, the exact required job name, branch rule enforcement and bypass permissions. |
+| "Check '...' is enabled in the policy but is not installed" | Install the package that provides the check in the scoring job, or remove it from `checks`. `k11-eval plugins` lists installed checks. |
+| `k11-eval validate` reports an unknown key | The policy has a typo or a key from a newer version. Compare with `k11-eval schema policy`. |
 | No scorecard or artifact | Read the scoring step's log for invalid policy, Git or path errors. Check that the upload uses `if: always()` and the same directory as `output`. |

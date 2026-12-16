@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/K11-Software-Solutions/k11-ai-python-code-eval/blob/main/k11_eval/schemas/scorecard-v1.schema.json",
+  "title": "K11 scorecard (scorecard.json)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "verdict",
+    "verdict_summary",
+    "weight_passing",
+    "commits",
+    "areas",
+    "test_comparisons",
+    "failed_tests",
+    "annotations",
+    "manual_review"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "verdict": {
+      "enum": [
+        "PASS",
+        "FAIL",
+        "NEEDS_REVIEW"
+      ]
+    },
+    "verdict_summary": {
+      "type": "object",
+      "required": [
+        "outcome",
+        "category",
+        "category_label",
+        "reason",
+        "recommendation",
+        "confidence",
+        "text"
+      ],
+      "properties": {
+        "outcome": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "NEEDS DECISION"
+          ]
+        },
+        "category": {
+          "enum": [
+            "none",
+            "implementation_defect",
+            "environment_issue",
+            "task_issue",
+            "needs_decision",
+            "patch_did_not_apply"
+          ]
+        },
+        "defect_type": {
+          "type": "string"
+        }
+      }
+    },
+    "weight_passing": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "commits": {
+      "type": "object",
+      "required": [
+        "base",
+        "reference",
+        "candidate"
+      ],
+      "properties": {
+        "base": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "reference": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "candidate": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "areas": {
+      "type": "array",
+      "minItems": 5,
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "weight",
+          "status",
+          "notes"
+        ],
+        "properties": {
+          "id": {
+            "enum": [
+              "python",
+              "testing",
+              "docker",
+              "benchmark",
+              "git"
+            ]
+          },
+          "status": {
+            "enum": [
+              "PASS",
+              "FAIL",
+              "NEEDS_REVIEW"
+            ]
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "test_comparisons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "group",
+          "base",
+          "reference",
+          "candidate"
+        ],
+        "properties": {
+          "group": {
+            "enum": [
+              "FAIL_TO_PASS",
+              "HOLDOUT",
+              "PASS_TO_PASS"
+            ]
+          }
+        }
+      }
+    },
+    "failed_tests": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "annotations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "level",
+          "path",
+          "message"
+        ]
+      }
+    },
+    "task_validation": {
+      "type": "array"
+    },
+    "performance": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "provenance": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "candidate_patch": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "checks": {
+      "type": "object"
+    },
+    "advisory_judge": {
+      "type": "object"
+    },
+    "manual_review": {
+      "type": "string"
+    }
+  }
+}

@@ -6,10 +6,10 @@ import unittest
 from unittest import mock
 import json
 
-import collect
-import score
+from k11_eval import collect
+from k11_eval import score
 import sys
-from collect import CollectError, docker_command, export_snapshot, normalize_static, parse_env
+from k11_eval.collect import CollectError, docker_command, export_snapshot, normalize_static, parse_env
 
 
 class CollectTests(unittest.TestCase):
@@ -71,7 +71,7 @@ class CollectTests(unittest.TestCase):
                 "import pytest\nclass TestA:\n    def test_m(self):\n        pass\n"
                 "@pytest.mark.parametrize('v', [1, 'a b'])\ndef test_p(v):\n    pass\ndef test_plain():\n    pass\n",
                 encoding="utf-8")
-            plugin = str(Path(__file__).resolve().parents[1] / "pytest_plugin")
+            plugin = str(Path(__file__).resolve().parents[1] / "k11_eval" / "pytest_plugin")
             env = {**os.environ, "PYTHONPATH": plugin, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
             subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml", str(root / "all.xml"), "pkg"],
                            cwd=root, env=env, capture_output=True, check=True)

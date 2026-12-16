@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/K11-Software-Solutions/k11-ai-python-code-eval/blob/main/k11_eval/schemas/apply-v1.schema.json",
+  "title": "K11 candidate patch record (candidate.apply.json)",
+  "type": "object",
+  "required": [
+    "applied",
+    "commit"
+  ],
+  "properties": {
+    "applied": {
+      "type": "boolean"
+    },
+    "commit": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "base": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "patch_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "error": {
+      "type": "string"
+    }
+  },
+  "if": {
+    "properties": {
+      "applied": {
+        "const": true
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "commit": {
+        "type": "string",
+        "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+      }
+    }
+  }
+}

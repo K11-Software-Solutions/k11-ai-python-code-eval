@@ -6,7 +6,7 @@ import unittest
 
 import hashlib
 
-from score import (EvidenceError, evaluate, markdown, not_applied_report, parse_junit, python_findings, read_apply,
+from k11_eval.score import (EvidenceError, evaluate, markdown, not_applied_report, parse_junit, python_findings, read_apply,
                    read_run, scorecard_html)
 
 
