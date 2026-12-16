@@ -171,6 +171,10 @@ Each rerun or extra run costs one container. Start with `repeat: '3'` and order 
 
 To compare models without building your own tasks, use [`dataset/`](../dataset/README.md). Give each model a task's `issue.md` and `src/`, save its diff to `submissions/<model>/<task-id>/<sample>.patch`, then run `python -I dataset/k11_dataset.py run --image k11-dataset --submissions submissions --controls --output reports --k 1,5`. `leaderboard.html` ranks models by mean pass@k across the tasks they attempted and links to every task's pass@k page. Keep `--controls` on: `control-reference` must solve every task, and `control-shortcut` shows how many test-gaming patches slip past the deterministic checks.
 
+### Add an advisory LLM review
+
+When a candidate passes but you are unsure it fixes the real bug, turn on `llm-judge` with an `anthropic-api-key` from a secret, and pass `issue:` if you have the task text. The scorecard gains an "Advisory LLM review" section that scores root cause, readability and scope from 1 to 5. Read it as a second opinion that points you at code to check. It never changes the verdict, so gate merges on the verdict alone. The review sends the diffs to the Anthropic API, so keep it off for code that must not leave your infrastructure.
+
 ## 7. Make the Check Required
 
 1. Run your benchmark in report-only mode first. Confirm that a known-good candidate passes, a deliberate regression fails, and a broken harness returns `NEEDS_REVIEW`.

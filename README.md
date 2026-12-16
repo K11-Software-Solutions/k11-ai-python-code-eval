@@ -1,6 +1,6 @@
 # K11 AI Python Code Eval
 
-An evidence-based GitHub Action and Python CLI for evaluating AI-generated Python patches. It compares a baseline, a known-good reference fix and a candidate against the same tests, then tells you whether the candidate fixed the bug and kept behavior that already worked. The candidate can be written by a person or a model; the tool does not try to identify its author. Scoring is deterministic and uses **no LLM or API key**.
+An evidence-based GitHub Action and Python CLI for evaluating AI-generated Python patches. It compares a baseline, a known-good reference fix and a candidate against the same tests, then tells you whether the candidate fixed the bug and kept behavior that already worked. The candidate can be written by a person or a model; the tool does not try to identify its author. Scoring is deterministic and uses **no LLM or API key**; an optional, advisory LLM review can be added next to the verdict.
 
 **Start here:** [User manual](docs/user-manual.md) | [GitHub Marketplace](https://github.com/marketplace/actions/k11-ai-python-code-eval)
 
@@ -252,6 +252,31 @@ python -I dataset/k11_dataset.py run --image k11-dataset --submissions submissio
 
 It writes `results.json` and a `leaderboard.html` with mean pass@k per model across tasks, plus per-task pass@k pages and per-sample scorecards. A patch that does not apply counts as `FAIL` (`patch_did_not_apply`). `python dataset/k11_dataset.py check` validates every task locally with pytest and no Docker. [`dataset/generate.py`](dataset/generate.py) asks Claude models for patches, and the [leaderboard workflow](.github/workflows/leaderboard.yml) scores them weekly and publishes the results to GitHub Pages; see the [dataset README](dataset/README.md#public-leaderboard).
 
+## Advisory LLM review (optional)
+
+Tests and deterministic checks cannot always tell a root-cause fix from a symptom patch. Set `llm-judge: 'true'` to add a Claude review next to the verdict. The review scores the candidate from 1 to 5 on three questions: does it fix the root cause, is it readable, and is its scope focused. It also gives a one-line summary and any concerns.
+
+```yaml
+- uses: K11-Software-Solutions/k11-ai-python-code-eval@<release>
+  with:
+    # ...the usual inputs...
+    llm-judge: 'true'
+    anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+    issue: ${{ runner.temp }}/trusted/issue.md   # optional
+    judge-model: claude-opus-5-5                 # default
+```
+
+The review is advisory:
+
+- It never changes the verdict, an area or a test result. `judge.py` refuses to write if it would.
+- It is written to `judge.json` and shown in its own section of the Markdown, HTML and PR-comment scorecards. The `judge-json` output gives the path.
+- The diffs are sent whole or not at all. Input above 150,000 characters is skipped, not truncated.
+- A refusal, a malformed answer or an API error is recorded as skipped, with a warning.
+- Diff content is marked as data, so instructions planted in the candidate are not followed.
+- Refusal fallbacks stay off, so the review is always credited to the model named.
+
+Locally: `python -I judge.py --scorecard out --repo repo --issue issue.md` with `anthropic` installed and `ANTHROPIC_API_KEY` set.
+
 ## Policy reference
 
 Start from [the example policy](demo/policy.json). Keep the policy and test suite on the trusted side, outside the candidate's control.
@@ -284,4 +309,4 @@ The scorer checks that evidence is consistent; it does not independently attest 
 
 ## Trust boundary
 
-The scoring job reads Git objects and evidence as data. It does not execute PR code, build PR Dockerfiles, install PR dependencies, send source to a model or use repository secrets. The collector does run candidate code, inside the trusted image with no network, a read-only root filesystem, all capabilities dropped and resource limits. Run it in a separate, ephemeral job with trusted tests and image and no secrets. Do not run a candidate in a privileged `pull_request_target` workflow or on a persistent shared runner. Treat reports from candidate-controlled jobs as advisory, never as a trusted merge gate. See [GitHub's secure-use guidance](https://docs.github.com/en/actions/reference/security/secure-use).
+The scoring job reads Git objects and evidence as data. It does not execute PR code, build PR Dockerfiles, install PR dependencies or use repository secrets, and by default it does not send source to a model. Only `llm-judge: 'true'` sends the issue text, reference diff and candidate diff to the Anthropic API, using the key you pass; leave it off for code that must not leave your infrastructure. The collector does run candidate code, inside the trusted image with no network, a read-only root filesystem, all capabilities dropped and resource limits. Run it in a separate, ephemeral job with trusted tests and image and no secrets. Do not run a candidate in a privileged `pull_request_target` workflow or on a persistent shared runner. Treat reports from candidate-controlled jobs as advisory, never as a trusted merge gate. See [GitHub's secure-use guidance](https://docs.github.com/en/actions/reference/security/secure-use).

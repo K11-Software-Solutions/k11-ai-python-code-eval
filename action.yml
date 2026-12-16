@@ -43,6 +43,21 @@ inputs:
   sarif:
     description: Optional path for a SARIF 2.1.0 file of the findings, to upload with github/codeql-action/upload-sarif.
     default: ''
+  llm-judge:
+    description: Set true to add an advisory Claude review (root cause, readability, scope). Sends the diffs and issue to the Anthropic API. Never changes the verdict.
+    default: 'false'
+  anthropic-api-key:
+    description: Anthropic API key for llm-judge. Pass it from a secret.
+    default: ''
+  judge-model:
+    description: Claude model for llm-judge.
+    default: claude-opus-5-5
+  judge-effort:
+    description: Effort for llm-judge (low, medium, high, xhigh or max).
+    default: medium
+  issue:
+    description: Optional path to the issue or task text, given to llm-judge.
+    default: ''
   github-token:
     description: Token used only for the PR comment.
     default: ${{ github.token }}
@@ -89,6 +104,9 @@ outputs:
   sarif:
     description: Absolute path of the SARIF file, when one was written.
     value: ${{ steps.score.outputs.sarif }}
+  judge-json:
+    description: Path of judge.json, when llm-judge ran.
+    value: ${{ steps.score.outputs.judge-json }}
   comment-url:
     description: URL of the sticky PR comment, when one was posted.
     value: ${{ steps.score.outputs.comment-url }}
@@ -114,22 +132,40 @@ runs:
         PR_NUMBER: ${{ inputs.pr-number }}
         SARIF_PATH: ${{ inputs.sarif }}
         K11_TOKEN: ${{ inputs.github-token }}
+        LLM_JUDGE: ${{ inputs.llm-judge }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        JUDGE_MODEL: ${{ inputs.judge-model }}
+        JUDGE_EFFORT: ${{ inputs.judge-effort }}
+        ISSUE_PATH: ${{ inputs.issue }}
       run: |
         flags=()
         if [[ "$REPORT_ONLY" == true ]]; then flags+=(--report-only); fi
         rc=0
-        verdict=$(env -u K11_TOKEN python3 -I "$ACTION_DIR/score.py" --repo "$REPO_PATH" --policy "$POLICY_PATH" \
+        verdict=$(env -u K11_TOKEN -u ANTHROPIC_API_KEY python3 -I "$ACTION_DIR/score.py" --repo "$REPO_PATH" --policy "$POLICY_PATH" \
           --evidence "$EVIDENCE_PATH" --base "$BASE_SHA" --reference "$REFERENCE_SHA" \
           --head "$HEAD_SHA" --output "$REPORT_PATH" "${flags[@]}") || rc=$?
         case "$verdict" in
           PASS|FAIL|NEEDS_REVIEW)
             printf 'verdict=%s\n' "$verdict" >> "$GITHUB_OUTPUT"
+            if [[ "$LLM_JUDGE" == true ]]; then
+              judge=(--scorecard "$REPORT_PATH" --repo "$REPO_PATH" --model "$JUDGE_MODEL" --effort "$JUDGE_EFFORT")
+              if [[ -n "$ISSUE_PATH" ]]; then judge+=(--issue "$ISSUE_PATH"); fi
+              if [[ -z "$ANTHROPIC_API_KEY" ]]; then
+                echo "::warning title=K11 AI Python Code Eval::llm-judge is on but anthropic-api-key is empty; skipping the advisory review."
+              elif python3 -m venv "$RUNNER_TEMP/k11-judge-venv" \
+                && "$RUNNER_TEMP/k11-judge-venv/bin/pip" install --quiet anthropic==2.21.0 \
+                && env -u K11_TOKEN "$RUNNER_TEMP/k11-judge-venv/bin/python" -I "$ACTION_DIR/judge.py" "${judge[@]}"; then
+                printf 'judge-json=%s\n' "$(realpath -- "$REPORT_PATH/judge.json")" >> "$GITHUB_OUTPUT"
+              else
+                echo "::warning title=K11 AI Python Code Eval::The advisory LLM review failed; the verdict is unaffected."
+              fi
+            fi
             cat -- "$REPORT_PATH/scorecard.md" >> "$GITHUB_STEP_SUMMARY"
             publish=(--scorecard "$REPORT_PATH" --comment-key "$COMMENT_KEY" --pr-number "$PR_NUMBER")
             if [[ "$ANNOTATIONS" != false ]]; then publish+=(--annotations); fi
             if [[ "$COMMENT" == true ]]; then publish+=(--comment); fi
             if [[ -n "$SARIF_PATH" ]]; then publish+=(--sarif "$SARIF_PATH"); fi
-            GITHUB_TOKEN="$K11_TOKEN" python3 -I "$ACTION_DIR/publish.py" "${publish[@]}" \
+            GITHUB_TOKEN="$K11_TOKEN" env -u ANTHROPIC_API_KEY python3 -I "$ACTION_DIR/publish.py" "${publish[@]}" \
               || echo "::warning title=K11 AI Python Code Eval::Could not publish outputs, annotations or the PR comment."
             ;;
         esac

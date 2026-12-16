@@ -89,6 +89,22 @@ jobs:
           WEIGHT: ${{ steps.collected.outputs.weight-passing }}
           HTML: ${{ steps.collected.outputs.scorecard-html }}
         run: test "$VERDICT" = PASS && test "$WEIGHT" = 100 && grep -q 'badge PASS' "$HTML"
+      - uses: ./
+        id: judge-off
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          policy: demo/policy.json
+          evidence: ${{ runner.temp }}/k11-demo/collected
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          head: ${{ steps.benchmark.outputs.good }}
+          output: ${{ runner.temp }}/k11-demo/action-judge-no-key
+          llm-judge: 'true'
+      - name: Check llm-judge without a key leaves the verdict alone
+        env:
+          VERDICT: ${{ steps.judge-off.outputs.verdict }}
+          JUDGE: ${{ steps.judge-off.outputs.judge-json }}
+        run: test "$VERDICT" = PASS && test -z "$JUDGE"
       - name: Collect with reruns, order checks and static checks
         uses: ./collect
         with:
