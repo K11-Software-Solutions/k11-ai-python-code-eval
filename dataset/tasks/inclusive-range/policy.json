@@ -4,6 +4,7 @@
     "test_ranges::test_upper_bound_is_inclusive"
   ],
   "pass_to_pass": [
+    "test_ranges::test_lower_bound_is_inclusive",
     "test_ranges::test_inside",
     "test_ranges::test_below",
     "test_ranges::test_above",
@@ -11,5 +12,9 @@
   ],
   "allow_changes": [
     "*.py"
-  ]
+  ],
+  "mutation": {
+    "mode": "enforce",
+    "min_score": 0.8
+  }
 }

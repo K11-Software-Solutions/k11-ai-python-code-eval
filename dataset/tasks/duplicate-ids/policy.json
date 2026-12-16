@@ -16,5 +16,9 @@
       "test_dupes::test_large_input"
     ],
     "max_slowdown": 3
+  },
+  "mutation": {
+    "mode": "enforce",
+    "min_score": 0.8
   }
 }

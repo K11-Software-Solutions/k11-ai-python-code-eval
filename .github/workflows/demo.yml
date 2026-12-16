@@ -23,7 +23,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet pytest==8.4.2 jsonschema==4.25.1
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -v
-          "$RUNNER_TEMP/venv/bin/python" -I dataset/k11_dataset.py check
+          "$RUNNER_TEMP/venv/bin/python" -I dataset/k11_dataset.py check --mutation
       - name: Run Docker benchmark
         id: benchmark
         env:
@@ -144,6 +144,7 @@ jobs:
           order-checks: 'true'
           policy: demo/policy.json
           static-checks: 'true'
+          mutation-checks: 'true'
       - uses: ./
         id: deep
         with:
@@ -169,6 +170,9 @@ jobs:
           assert "ruff: 0 new error(s)" in notes["python"] and "mypy: 0 new error(s)" in notes["python"], notes["python"]
           checks = {c["check"]: c["status"] for c in report["task_validation"]}
           assert any("rerun" in k and v == "pass" for k, v in checks.items()), checks
+          mutation = report["mutation"]
+          assert (mutation["mutants"], mutation["killed"], mutation["score"]) == (4, 4, 1.0), mutation
+          assert any("mutation" in k and v == "pass" for k, v in checks.items()), checks
           ' "$SCORECARD"
       - name: Write candidates manifest
         env:

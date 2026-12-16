@@ -49,6 +49,34 @@
       },
       "uniqueItems": true,
       "minItems": 0
+    },
+    "mutant": {
+      "type": "object",
+      "required": [
+        "id",
+        "path",
+        "line",
+        "operator",
+        "description"
+      ],
+      "description": "For reference.mutant-N runs: which change was made to the reference fix.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "operator": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      }
     }
   }
 }

@@ -27,6 +27,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+from . import mutate
 from .plugins import Runner, register_runner, runners
 
 
@@ -254,7 +255,8 @@ def normalize_static(tool, stdout, case_prefix="/case/"):
 
 def capture(repo, image, evidence, phase, sha, suite_dir=None, pytest_args=("/suite",), env=None,
             memory="512m", pids=128, cpus="1", timeout=300, suite_name="k11", repeat=1, order_tests=None,
-            static_paths=None, perf_tests=None, perf_runs=3, runner="pytest", test_command=None, api_paths=None):
+            static_paths=None, perf_tests=None, perf_runs=3, runner="pytest", test_command=None, api_paths=None,
+            extra=None):
     """Run one phase and write {phase}.json/.xml/.log plus any reruns, order checks and static checks.
 
     repeat > 1 adds {phase}.rerun-N.*; order_tests (candidate only) adds candidate.reverse.* and
@@ -282,7 +284,7 @@ def capture(repo, image, evidence, phase, sha, suite_dir=None, pytest_args=("/su
             stdout, note = convert_output(runner, stdout, suite_name)
             return write_run(evidence, stem, sha, code, stdout, stderr + note, details, runner=runner, **extra)
 
-        record = run_tests(phase)
+        record = run_tests(phase, **(extra or {}))
         for number in range(2, repeat + 1):
             run_tests(f"{phase}.rerun-{number}", run=number)
         if order_tests and phase == "candidate":
@@ -363,6 +365,38 @@ def apply_patch(repo, base, patch_path):
                      env=env, timeout=60, text=True).stdout.strip()
     record.update(applied=True, commit=commit)
     return record
+
+
+def mutant_commits(repo, base, reference, limit):
+    """Commits on top of the reference, each with one mutant of a line the reference fix changed.
+
+    Returns [(record, sha)]; record is the mutant's id, path, line, operator and description (see mutate.py).
+    """
+    pairs = []
+    for path in changed_python(repo, base, reference):
+        after = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", f"{reference}:{path}"], capture_output=True,
+                               timeout=60)
+        if after.returncode != 0:
+            continue  # deleted by the reference fix
+        before = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", f"{base}:{path}"], capture_output=True,
+                                timeout=60)
+        pairs.append((path, before.stdout if before.returncode == 0 else None, after.stdout))
+    commits = []
+    with TemporaryDirectory(prefix="k11-mutants-") as temp:
+        env = {**os.environ, **GIT_IDENTITY, "GIT_INDEX_FILE": str(Path(temp) / "index")}
+        git = ["git", "-C", str(repo), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+        for number, mutant in enumerate(mutate.mutants_for_files(pairs, limit), 1):
+            record = mutant.record(number)
+            mode = run(*git, "ls-tree", reference, "--", mutant.path, timeout=60, text=True).stdout.split()[0]
+            blob = subprocess.run([*git, "hash-object", "-w", "--stdin"], input=mutant.source, capture_output=True,
+                                  timeout=60, check=True).stdout.decode().strip()
+            run(*git, "read-tree", reference, env=env, timeout=120)
+            run(*git, "update-index", "--cacheinfo", f"{mode},{blob},{mutant.path}", env=env, timeout=60)
+            tree = run(*git, "write-tree", env=env, timeout=120, text=True).stdout.strip()
+            sha = run(*git, "commit-tree", tree, "-p", reference, "-m", f"K11 mutant {record['id']}: {record['description']}",
+                      env=env, timeout=60, text=True).stdout.strip()
+            commits.append((record, sha))
+    return commits
 
 
 def sha256_file(path):
@@ -462,6 +496,9 @@ def main(argv=None):
     parser.add_argument("--perf-checks", action="store_true",
                         help="Time the policy's performance.tests on reference and candidate (needs --policy).")
     parser.add_argument("--perf-runs", type=int, default=3, help="Timed runs per phase for --perf-checks.")
+    parser.add_argument("--mutation-checks", action="store_true",
+                        help="Run the suite against small mutants of the reference fix's changed Python lines.")
+    parser.add_argument("--mutation-limit", type=int, default=mutate.DEFAULT_LIMIT, help="Most mutants to run.")
     args = parser.parse_args(argv)
     try:
         evidence = args.evidence.resolve()
@@ -478,6 +515,8 @@ def main(argv=None):
             raise CollectError("--perf-checks needs --policy to know which tests to time")
         if not 1 <= args.perf_runs <= 10:
             raise CollectError("--perf-runs must be between 1 and 10")
+        if not 1 <= args.mutation_limit <= mutate.MAX_LIMIT:
+            raise CollectError(f"--mutation-limit must be between 1 and {mutate.MAX_LIMIT}")
         runner = runners()[args.runner]
         if not runner.pytest_plugin and (args.order_checks or args.perf_checks):
             raise CollectError("--order-checks and --perf-checks use a pytest plugin, so they need --runner pytest")
@@ -526,10 +565,17 @@ def main(argv=None):
             record = capture(args.repo, image, directory, phase, sha, order_tests=order_tests, static_paths=static,
                              api_paths=api, **options)
             print(f"{directory.relative_to(evidence) / phase}: exit {record['exit_code']}", file=sys.stderr)
+        if args.mutation_checks:
+            plain = {key: value for key, value in options.items() if key not in ("repeat", "perf_tests", "perf_runs")}
+            for record, sha in mutant_commits(args.repo, args.base, args.reference, args.mutation_limit):
+                stem = f"reference.mutant-{record['id'][1:]}"
+                result = capture(args.repo, image, evidence, stem, sha, extra={"mutant": record}, **plain)
+                print(f"{stem} ({record['path']} {record['description']}): exit {result['exit_code']}", file=sys.stderr)
         commits = {"base": args.base, "reference": args.reference,
                    "candidates": {str(directory.relative_to(evidence)) or ".": sha for directory, sha in heads}}
         settings = {"runner": args.runner, "test_args": test_args, "repeat": args.repeat, "order_checks": args.order_checks,
                     "static_checks": args.static_checks, "api_checks": args.api_checks, "perf_checks": args.perf_checks,
+                    "mutation_checks": args.mutation_limit if args.mutation_checks else 0,
                     "memory": args.memory, "cpus": args.cpus, "pids_limit": args.pids_limit, "timeout": args.timeout}
         write_manifest(evidence, image, commits, settings)
     except (CollectError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:

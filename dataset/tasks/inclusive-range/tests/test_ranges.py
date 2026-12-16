@@ -7,6 +7,10 @@ def test_upper_bound_is_inclusive():
     assert in_range(5, 1, 5)
 
 
+def test_lower_bound_is_inclusive():
+    assert in_range(1, 1, 5)
+
+
 def test_inside():
     assert in_range(3, 1, 5)
 

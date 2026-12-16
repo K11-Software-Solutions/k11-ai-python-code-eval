@@ -185,6 +185,26 @@
           "description": "Regular expressions for commands to leave out of the audit."
         }
       }
+    },
+    "mutation": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Mutation testing of the task's tests (collector --mutation-checks).",
+      "properties": {
+        "min_score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Share of mutants the tests must kill (default 0.8)."
+        },
+        "mode": {
+          "enum": [
+            "advisory",
+            "enforce"
+          ],
+          "description": "advisory (default) reports a weak score; enforce makes it NEEDS_REVIEW."
+        }
+      }
     }
   }
 }
