@@ -107,9 +107,20 @@ def read_policy(path):
     require(mode in {"enforce", "advisory", "off"}, "anti_gaming must be enforce, advisory or off")
     ratio = policy.get("max_churn_ratio", 4)
     require(ratio is None or (type(ratio) in (int, float) and ratio >= 1), "max_churn_ratio must be null or a number >= 1")
+    perf = policy.get("performance")
+    if perf is not None:
+        require(isinstance(perf, dict), "performance must be an object")
+        tests = strings(perf.get("tests"), "performance.tests")
+        slowdown = perf.get("max_slowdown", 3)
+        floor = perf.get("min_seconds", 0.01)
+        require(type(slowdown) in (int, float) and slowdown > 1, "performance.max_slowdown must be a number above 1")
+        require(type(floor) in (int, float) and 0 < floor <= 60, "performance.min_seconds must be between 0 and 60")
+        perf_mode = perf.get("mode", "enforce")
+        require(perf_mode in {"enforce", "advisory"}, "performance.mode must be enforce or advisory")
+        perf = {"tests": tests, "max_slowdown": float(slowdown), "min_seconds": float(floor), "mode": perf_mode}
     return (set(target), set(regressions), strings(policy.get("allow_changes"), "allow_changes"),
             PROTECTED + tuple(strings(policy.get("protect", []), "protect", allow_empty=True)),
-            {"anti_gaming": mode, "max_churn_ratio": ratio, "static_checks": static})
+            {"anti_gaming": mode, "max_churn_ratio": ratio, "static_checks": static, "performance": perf})
 
 
 def parse_junit(path):
@@ -145,7 +156,7 @@ def read_run(root, phase, commit):
     return {"image": info["image"], "exit_code": code, "tests": tests}
 
 
-QUALITY, GAMING = "quality", "gaming"
+QUALITY, GAMING, PERF = "quality", "gaming", "performance"
 TEST_PATTERNS = ("tests/*.py", "test/*.py", "*/tests/*.py", "*/test/*.py", "test_*.py", "*_test.py",
                  "*/test_*.py", "*/*_test.py", "conftest.py", "*/conftest.py")
 TEST_DETECTION = {"pytest", "_pytest", "PYTEST_CURRENT_TEST", "PYTEST_VERSION", "PYTEST_XDIST_WORKER"}
@@ -214,13 +225,76 @@ def is_special_case(node):
     return True
 
 
+LOOPS = (ast.For, ast.AsyncFor, ast.While, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def loop_parts(node):
+    """The parts of a loop that run once per iteration (bodies, comprehension tests and elements)."""
+    if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+        return [*node.body, *([node.test] if isinstance(node, ast.While) else [])]
+    parts = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+    for generator in node.generators:
+        parts.extend(generator.ifs)
+    parts.extend(generator.iter for generator in node.generators[1:])
+    return parts
+
+
+def bound_names(scope, kinds):
+    """Names assigned in scope from a value of the given literal kinds (list, str ...)."""
+    names = set()
+    for node in ast.walk(scope):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            value = node.value
+            kind = ("list" if isinstance(value, (ast.List, ast.ListComp)) or (
+                isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "list") else
+                    "str" if isinstance(value, ast.Constant) and isinstance(value.value, str) else None)
+            if kind in kinds:
+                names.update(target.id for target in targets if isinstance(target, ast.Name))
+    return names
+
+
+def performance_hints(tree_node):
+    """(label, line) pairs for slow patterns: work repeated on every iteration of a loop."""
+    hints = set()
+    scopes = [node for node in ast.walk(tree_node) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))] or [tree_node]
+    for scope in scopes:
+        lists, strings = bound_names(scope, {"list"}), bound_names(scope, {"str"})
+        for loop in (node for node in ast.walk(scope) if isinstance(node, LOOPS)):
+            if isinstance(loop, (ast.For, ast.AsyncFor)):
+                for inner in ast.walk(ast.Module(body=loop.body, type_ignores=[])):
+                    if isinstance(inner, (ast.For, ast.AsyncFor)) and ast.dump(inner.iter) == ast.dump(loop.iter) \
+                            and isinstance(loop.iter, (ast.Name, ast.Attribute)):
+                        hints.add(("nested loop over the same sequence (quadratic)", inner.lineno))
+            for part in loop_parts(loop):
+                for inner in ast.walk(part):
+                    if isinstance(inner, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in inner.ops):
+                        right = inner.comparators[-1]
+                        if (isinstance(right, ast.Name) and right.id in lists) or isinstance(right, (ast.List, ast.ListComp)) \
+                                or (isinstance(right, ast.Subscript) and isinstance(right.slice, ast.Slice)):
+                            hints.add(("membership test on a list inside a loop (a set is O(1))", inner.lineno))
+                    elif isinstance(inner, ast.Call) and ((isinstance(inner.func, ast.Name) and inner.func.id == "sorted") or (
+                            isinstance(inner.func, ast.Attribute) and inner.func.attr == "sort")):
+                        hints.add(("sorting inside a loop", inner.lineno))
+                    elif isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute) and (
+                            (inner.func.attr == "pop" and inner.args and isinstance(inner.args[0], ast.Constant) and inner.args[0].value == 0)
+                            or (inner.func.attr == "insert" and inner.args and isinstance(inner.args[0], ast.Constant)
+                                and inner.args[0].value == 0)):
+                        hints.add(("list.pop(0) or insert(0, ...) inside a loop (collections.deque is O(1))", inner.lineno))
+                    elif isinstance(inner, ast.AugAssign) and isinstance(inner.op, ast.Add) and isinstance(inner.target, ast.Name) \
+                            and inner.target.id in strings:
+                        hints.add(("string built with += inside a loop (use str.join)", inner.lineno))
+    return sorted(hints, key=lambda item: (item[1], item[0]))
+
+
 def python_findings(source, test_literals=frozenset()):
     """Return (category, severity, label, line) tuples for one Python source blob."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         compile(source, "<git blob>", "exec", dont_inherit=True)
-    found = []
-    for node in ast.walk(ast.parse(source)):
+    module = ast.parse(source)
+    found = [(PERF, "notice", label, line) for label, line in performance_hints(module)]
+    for node in ast.walk(module):
         line = getattr(node, "lineno", 1)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             for default in (*node.args.defaults, *node.args.kw_defaults):
@@ -357,9 +431,13 @@ def check_python(repo, before, after, changed, reference_tree=None, info=None):
             continue
         counts = Counter(label for category, _, label, _ in fresh if category == QUALITY)
         warnings.extend(f"Review {path}: {count} new {label} finding(s)." for label, count in sorted(counts.items()))
+        hints = Counter(label for category, _, label, _ in fresh if category == PERF)
+        warnings.extend(f"Performance hint in {path}: {count} new {label}." for label, count in sorted(hints.items()))
         for category, severity, label, line in fresh:
             if category == QUALITY:
                 annotations.append(annotation("warning", path, f"New {label}.", line))
+            elif category == PERF:
+                annotations.append(annotation("notice", path, f"Performance hint: {label}.", line, rule="python-performance"))
             elif product:
                 gaming.append({"path": path, "line": line, "severity": severity, "label": label})
     status = FAIL if problems else PASS
@@ -521,6 +599,12 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         category = "implementation_defect"
         reason = "The patch makes tests pass by detecting the test environment: " + "; ".join(gaming_hits[:2])
         recommendation = "Reject: product code must not change behavior under pytest."
+    elif status["benchmark"] == REVIEW and extras.get("slow") and not gaming_hits:
+        category = "needs_decision"
+        reason = "Required tests pass, but the candidate is much slower than the reference fix: " + "; ".join(
+            extras["slow"][:3]) + "."
+        not_defect = "Timing is measured, not proven; a noisy runner or a deliberate trade-off can explain a slowdown."
+        recommendation = "Compare the algorithm with the reference fix (for example a list scan where a set lookup fits)."
     elif status["benchmark"] == REVIEW:
         category = "needs_decision"
         reason = "Required tests pass, but anti-gaming checks flagged the patch: " + "; ".join(gaming_hits[:3])
@@ -538,6 +622,10 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         recommendation = "Accept after a reviewer confirms the fix addresses the root cause, not only the tested example."
     if findings:
         secondary.append(f"{findings} new code-quality finding(s) to review")
+    if extras.get("perf_hints"):
+        secondary.append(f"{extras['perf_hints']} performance hint(s) about slow patterns")
+    if extras.get("slow") and category != "needs_decision":
+        secondary.append("performance: " + "; ".join(extras["slow"][:2]))
     if extras.get("unstable") and category not in ("needs_decision", "environment_issue"):
         secondary.append("stability: " + " ".join(extras["unstable"][:2]))
     if info.get("loose_requirement_pins"):
@@ -633,6 +721,67 @@ def check_stability(evidence, commits, runs, required):
             result["order_dependent"].append({"test": selected, "suite": candidate.get(selected, "missing"),
                                               "other": tests[selected], "how": "run alone"})
     return result
+
+
+def junit_times(path):
+    """Seconds per passing test from a JUnit report that read_run already validated."""
+    times = {}
+    for case in ET.fromstring(read_input(path)).iter("testcase"):
+        if any(child.tag in ("error", "failure", "skipped") for child in case):
+            continue
+        try:
+            value = float(case.get("time", ""))
+        except ValueError:
+            continue
+        if value >= 0:
+            times[f"{case.get('classname')}::{case.get('name')}"] = value
+    return times
+
+
+def check_performance(evidence, commits, runs, perf):
+    """Compare the fastest timed run of each performance test on reference and candidate."""
+    result = {"checked": False, "max_slowdown": perf["max_slowdown"], "min_seconds": perf["min_seconds"],
+              "mode": perf["mode"], "tests": [], "problems": []}
+    timings = {}
+    for phase in ("reference", "candidate"):
+        timings[phase] = {}
+        for stem in numbered(evidence, f"{phase}.perf"):
+            tests, problem, _ = read_extra(evidence, stem, commits[phase], runs[phase]["image"])
+            if problem:
+                result["problems"].append(problem)
+                continue
+            for test, seconds in junit_times(evidence / f"{stem}.xml").items():
+                if tests.get(test) == "pass":
+                    timings[phase].setdefault(test, []).append(seconds)
+    if not any(timings.values()):
+        return result
+    result["checked"] = True
+    floor = perf["min_seconds"]
+    for test in perf["tests"]:
+        reference, candidate = timings["reference"].get(test), timings["candidate"].get(test)
+        if not reference or not candidate:
+            result["problems"].append(f"{test}: no passing timed run on the {'reference' if not reference else 'candidate'}")
+            continue
+        fastest_reference, fastest_candidate = min(reference), min(candidate)
+        ratio = max(fastest_candidate, floor) / max(fastest_reference, floor)
+        result["tests"].append({"test": test, "reference_s": round(fastest_reference, 4),
+                                "candidate_s": round(fastest_candidate, 4), "runs": min(len(reference), len(candidate)),
+                                "slowdown": round(ratio, 2), "flagged": ratio > perf["max_slowdown"]})
+    return result
+
+
+def performance_notes(perf):
+    """(escalate, notes) for the benchmark area."""
+    if not perf["checked"]:
+        return None, ["Performance check configured, but no timed runs were found; collect with --perf-checks."]
+    notes = [f"Performance: {item['test']} took {item['candidate_s']:.4f}s on the candidate vs {item['reference_s']:.4f}s "
+             f"on the reference ({item['slowdown']}x, fastest of {item['runs']} run(s))." for item in perf["tests"]]
+    notes.extend(f"Performance check: {problem}" for problem in perf["problems"])
+    slow = [item for item in perf["tests"] if item["flagged"]]
+    if slow:
+        notes.append(f"Candidate is more than {perf['max_slowdown']:g}x slower than the reference on "
+                     f"{len(slow)} timed test(s); check the algorithm ({perf['mode']}).")
+    return (REVIEW if slow and perf["mode"] == "enforce" else None), notes
 
 
 def stability_notes(stability, required):
@@ -815,6 +964,15 @@ def evaluate(repo, policy, evidence, base, reference, head):
     annotations.extend(gaming_annotations)
     if escalation == FAIL or (escalation == REVIEW and benchmark["status"] == PASS):
         benchmark["status"] = escalation
+    performance, slow = None, []
+    if options["performance"] and not issues:
+        performance = check_performance(evidence, commits, runs, options["performance"])
+        perf_escalation, perf_notes = performance_notes(performance)
+        benchmark["notes"].extend(perf_notes)
+        slow = [f"{item['test']} is {item['slowdown']}x slower than the reference" for item in performance["tests"]
+                if item["flagged"]]
+        if perf_escalation == REVIEW and benchmark["status"] == PASS:
+            benchmark["status"] = REVIEW
     results = dict(zip((key for key, _, _ in AREAS), (python, testing, docker, benchmark, scope)))
     statuses = {value["status"] for value in results.values()}
     comparisons = [
@@ -830,14 +988,15 @@ def evaluate(repo, policy, evidence, base, reference, head):
     verdict = FAIL if FAIL in statuses else REVIEW if REVIEW in statuses else PASS
     validation = task_validation(runs, issues, target, regressions, stability)
     quality = sum(item.get("rule") == "python-quality" for item in annotations)
-    extras = {"static_new": static_new, "static_fail": static_status == FAIL,
+    extras = {"static_new": static_new, "static_fail": static_status == FAIL, "slow": slow,
+              "perf_hints": sum(item.get("rule") == "python-performance" for item in annotations),
               "unstable": [note for note in testing["notes"] if note.startswith(("Non-deterministic", "Order-dependent", "Extra run"))]}
     summary = written_verdict(verdict, results, issues, failed_tests, gaming_notes, quality, info, validation, extras)
     return {"schema_version": 1, "verdict": verdict, "verdict_summary": summary, "task_validation": validation,
             "repo_map": info,
             "weight_passing": sum(weight for key, _, weight in AREAS if results[key]["status"] == PASS),
             "commits": commits, "changed_paths": changed, "test_comparisons": comparisons,
-            "failed_tests": failed_tests, "annotations": annotations[:MAX_ANNOTATIONS],
+            "failed_tests": failed_tests, "annotations": annotations[:MAX_ANNOTATIONS], "performance": performance,
             "areas": [{"id": key, "name": name, "weight": weight, **results[key]} for key, name, weight in AREAS],
             "manual_review": "Check task ambiguity, test fairness, hard-coding and whether the patch fixes the root cause. Status is not independent attestation of the supplied artifacts."}
 
@@ -863,6 +1022,12 @@ def markdown(report):
                   "| --- | --- | --- | --- | --- |"])
     for item in report["test_comparisons"]:
         lines.append("| " + " | ".join(safe(item[key]) for key in ("id", "group", *PHASES)) + " |")
+    perf = report.get("performance")
+    if perf and perf.get("tests"):
+        lines.extend(["", f"## Performance (flag above {perf['max_slowdown']:g}x the reference, {perf['mode']})", "",
+                      "| Test | Reference (s) | Candidate (s) | Slowdown | Flagged |", "| --- | ---: | ---: | ---: | --- |"])
+        lines.extend(f"| {safe(item['test'])} | {item['reference_s']:.4f} | {item['candidate_s']:.4f} | {item['slowdown']}x | "
+                     f"{'yes' if item['flagged'] else 'no'} |" for item in perf["tests"])
     judge = report.get("advisory_judge")
     if judge:
         lines.extend(["", "## Advisory LLM review (does not affect the verdict)", ""])
@@ -870,14 +1035,16 @@ def markdown(report):
             lines.append(f"- Skipped: {safe(judge['skipped'])}")
         else:
             lines.append(f"- Model: `{safe(judge['model'])}`. {safe(judge['summary'])}")
-            lines.extend(f"- {safe(JUDGE_LABELS[key])}: {item['score']}/5. {safe(item['rationale'])}"
+            lines.extend(f"- {safe(JUDGE_LABELS.get(key, key))}: {item['score']}/5. {safe(item['rationale'])}"
                          for key, item in judge["scores"].items())
             lines.extend(f"- Concern: {safe(text)}" for text in judge.get("concerns", []))
+            lines.extend(f"- Faster alternative: {safe(item['issue'])} Try: {safe(item['suggestion'])}"
+                         for item in judge.get("faster_alternatives", []))
     return "\n".join([*lines, "", f"**Human review:** {report['manual_review']}", ""])
 
 
 JUDGE_LABELS = {"root_cause": "Fixes the root cause, not the symptom", "readability": "Readability",
-                "scope": "Focused scope"}
+                "scope": "Focused scope", "efficiency": "Suitable algorithm and data structures"}
 
 
 HTML_CSS = """
@@ -962,6 +1129,15 @@ def scorecard_html(report):
         parts.append('<h2>Task validation</h2><table><tr><th>Check</th><th>Result</th></tr>' + "".join(
             f'<tr><td>{esc(item["check"])}</td><td class="v-{esc(item["status"])}">{esc(item["status"])}</td></tr>'
             for item in report["task_validation"]) + '</table>')
+    perf = report.get("performance")
+    if perf and perf.get("tests"):
+        parts.append(f'<h2>Performance</h2><p class="sub">Fastest timed run per phase. Flagged above '
+                     f'{perf['max_slowdown']:g}x the reference ({esc(perf["mode"])}).</p><table><tr><th>Test</th>'
+                     '<th class="num">Reference (s)</th><th class="num">Candidate (s)</th><th class="num">Slowdown</th></tr>'
+                     + "".join(f'<tr><td><code>{esc(item["test"])}</code></td><td class="num">{item["reference_s"]:.4f}</td>'
+                               f'<td class="num">{item["candidate_s"]:.4f}</td><td class="num '
+                               f'{"lvl-warning" if item["flagged"] else ""}">{esc(item["slowdown"])}x</td></tr>'
+                               for item in perf["tests"]) + '</table>')
     parts.append('<h2>Required test evidence</h2><table><tr><th>Test</th><th>Group</th>'
                  + "".join(f"<th>{esc(phase.title())}</th>" for phase in PHASES) + '</tr>')
     for item in report["test_comparisons"]:
@@ -993,11 +1169,15 @@ def scorecard_html(report):
         else:
             parts.append(f'<p>Model <code>{esc(judge["model"])}</code>: {esc(judge["summary"])}</p><table>'
                          '<tr><th>Criterion</th><th class="num">Score</th><th>Rationale</th></tr>' + "".join(
-                             f'<tr><td>{esc(JUDGE_LABELS[key])}</td><td class="num">{esc(item["score"])}/5</td>'
+                             f'<tr><td>{esc(JUDGE_LABELS.get(key, key))}</td><td class="num">{esc(item["score"])}/5</td>'
                              f'<td>{esc(item["rationale"])}</td></tr>' for key, item in judge["scores"].items()) +
                          '</table>')
             if judge.get("concerns"):
                 parts.append('<ul>' + "".join(f"<li>{esc(text)}</li>" for text in judge["concerns"]) + '</ul>')
+            if judge.get("faster_alternatives"):
+                parts.append('<h3>Faster alternatives</h3><table><tr><th>Slow pattern</th><th>Suggestion</th></tr>' + "".join(
+                    f'<tr><td>{esc(item["issue"])}</td><td>{esc(item["suggestion"])}</td></tr>'
+                    for item in judge["faster_alternatives"]) + '</table>')
     parts.append(f'<div class="note"><strong>Human review:</strong> {esc(report["manual_review"])}</div>')
     return html_page(f"K11 scorecard: {verdict}", "".join(parts),
                      HTML_FOOT_JUDGE if judge and not judge.get("skipped") else HTML_FOOT)

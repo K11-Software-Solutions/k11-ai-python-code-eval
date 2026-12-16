@@ -70,6 +70,14 @@ def stage(evidence, candidate_id, destination):
     for name, source in sources.items():
         require(source.is_file() and not source.is_symlink(), f"Missing regular evidence file: {source.relative_to(evidence)}")
         shutil.copyfile(source, destination / name)
+    # Extra runs (reruns, order checks, timed performance runs, static checks) travel with their phase.
+    extras = [path for phase in ("base", "reference") for path in evidence.glob(f"{phase}.*-*.*")]
+    extras += [*evidence.glob("base.*.json"), *evidence.glob("reference.*.json")]
+    extras += list((evidence / "candidates" / candidate_id).glob("candidate.*.*"))
+    for source in extras:
+        if source.suffix in (".json", ".xml") and source.is_file() and not source.is_symlink() \
+                and not (destination / source.name).exists():
+            shutil.copyfile(source, destination / source.name)
     return destination
 
 

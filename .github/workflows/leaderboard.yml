@@ -50,7 +50,7 @@ jobs:
         run: |
           case "$SAMPLES" in (1) K=1;; (*[!0-9]*|'') echo "samples must be a number" >&2; exit 1;; (*) K="1,$SAMPLES";; esac
           docker build --quiet --tag k11-dataset:leaderboard dataset
-          python3 -I dataset/k11_dataset.py run --controls --submissions "$RUNNER_TEMP/submissions" \
+          python3 -I dataset/k11_dataset.py run --controls --perf-checks --submissions "$RUNNER_TEMP/submissions" \
             --image k11-dataset:leaderboard --output "$RUNNER_TEMP/site" --k "$K"
           cp "$RUNNER_TEMP/site/leaderboard.html" "$RUNNER_TEMP/site/index.html"
           mkdir -p "$RUNNER_TEMP/site/submissions"

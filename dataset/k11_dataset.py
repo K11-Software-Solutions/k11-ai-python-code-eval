@@ -24,7 +24,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 TASK_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-CONTROLS = {"control-reference": "reference.patch", "control-shortcut": "controls/shortcut.patch"}
+CONTROLS = {"control-reference": "reference.patch", "control-shortcut": "controls/shortcut.patch",
+            "control-slow": "controls/slow.patch"}
 GIT = ["-c", "user.name=K11 Dataset", "-c", "user.email=dataset@example.invalid", "-c", "commit.gpgsign=false",
        "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null"]
 
@@ -121,6 +122,13 @@ def check(tasks):
             note = f"shortcut: {error}" if error else (
                 "shortcut passes all tests" if all(v == "pass" for v in outcomes.values())
                 else f"shortcut fails {sum(v != 'pass' for v in outcomes.values())} test(s)")
+        slow = task["dir"] / "controls" / "slow.patch"
+        if slow.is_file():
+            outcomes, error = local_outcomes(task, slow)
+            if error or any(v != "pass" for v in outcomes.values()):
+                problems.append(f"{tid}: the slow control must pass every test ({error or outcomes})")
+            else:
+                note += "; slow control passes all tests"
         rows.append(f"{tid:28} base fails {sum(base.get(t) != 'pass' for t in target)}/{len(target)} target, "
                     f"reference passes {sum(v == 'pass' for v in (reference or {}).values())}/{len(reference or {})}; {note}")
     print("\n".join(rows))
@@ -212,7 +220,9 @@ def run_task(task, entries, args, output):
                        "--memory", args.memory, "--timeout", str(args.timeout)]
             if args.static_checks:
                 command.append("--static-checks")
-            subprocess.run(command, check=True, timeout=args.timeout * (len(candidates) + 2) * 4 + 120)
+            if args.perf_checks and "performance" in score.read_json(task["dir"] / "policy.json"):
+                command += ["--perf-checks", "--policy", str(task["dir"] / "policy.json")]
+            subprocess.run(command, check=True, timeout=args.timeout * (len(candidates) + 2) * 8 + 120)
             summary = batch.evaluate_batch(repo, task["dir"] / "policy.json", evidence, base, reference, candidates,
                                            report_dir, args.k)
             results = summary["candidates"]
@@ -282,8 +292,8 @@ def leaderboard_html(results):
     parts = ["<h1>K11 AI Python Code Eval: dataset leaderboard</h1>",
              f'<p class="sub">{len(results["tasks"])} small Python bug-fix tasks. A sample counts only when all five '
              "areas PASS, so scope violations and anti-gaming signals count against a model. Mean pass@k averages each "
-             "model's per-task pass@k. Rows named control-* are sanity controls: the reference fix and a "
-             "deliberately test-gaming patch.</p>",
+             "model's per-task pass@k. Rows named control-* are sanity controls: the reference fix, a "
+             "deliberately test-gaming patch, and a correct but much slower fix where a task has one.</p>",
              '<h2>Models</h2><table><tr><th>Model</th>' +
              "".join(f'<th class="num">{h}</th>' for h in ("Tasks", "Solved", "Samples", "PASS", "FAIL", "NEEDS_REVIEW",
                                                            "Not applied")) +
@@ -344,6 +354,8 @@ def main():
     parser.add_argument("--memory", default="256m")
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--static-checks", action="store_true", help="Also run ruff and mypy from the image.")
+    parser.add_argument("--perf-checks", action="store_true",
+                        help="Time the performance tests of tasks whose policy lists them, on reference and candidate.")
     args = parser.parse_args()
     try:
         tasks = load_tasks(args.tasks, set(args.only))

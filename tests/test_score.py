@@ -165,6 +165,61 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(report["verdict"], "NEEDS_REVIEW")
         self.assertIn("special-cased input", markdown(report))
 
+    def write_perf(self, phase, commit, seconds, number=1):
+        stem = f"{phase}.perf-{number}"
+        (self.root / f"{stem}.json").write_text(json.dumps({"commit": commit, "exit_code": 0, "image": IMAGE,
+                                                            "network": "none", "oom_killed": False}), encoding="utf-8")
+        (self.root / f"{stem}.xml").write_text(f'<testsuite><testcase classname="suite" name="test_kept" time="{seconds}"/>'
+                                                '</testsuite>', encoding="utf-8")
+
+    def perf_policy(self, **perf):
+        policy = json.loads(self.policy.read_text())
+        policy["performance"] = {"tests": [KEPT], **perf}
+        self.policy.write_text(json.dumps(policy), encoding="utf-8")
+
+    def test_large_slowdown_needs_review(self):
+        self.perf_policy(max_slowdown=3)
+        self.write_perf("reference", self.reference, 0.02)
+        self.write_perf("candidate", self.head, 0.9)
+        self.write_perf("candidate", self.head, 0.5, number=2)
+        report = self.report()
+        self.assertEqual(report["verdict"], "NEEDS_REVIEW")
+        item = report["performance"]["tests"][0]
+        self.assertEqual((item["candidate_s"], item["slowdown"], item["flagged"], item["runs"]), (0.5, 25.0, True, 1))
+        self.assertIn("much slower than the reference", report["verdict_summary"]["reason"])
+        self.assertIn("## Performance", markdown(report))
+        self.assertIn("<h2>Performance</h2>", scorecard_html(report))
+
+    def test_small_or_advisory_slowdown_passes(self):
+        self.perf_policy(max_slowdown=3, min_seconds=0.01)
+        self.write_perf("reference", self.reference, 0.001)
+        self.write_perf("candidate", self.head, 0.02)
+        report = self.report()
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertFalse(report["performance"]["tests"][0]["flagged"])
+        self.perf_policy(max_slowdown=3, mode="advisory")
+        self.write_perf("candidate", self.head, 1.0)
+        report = self.report()
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertTrue(report["performance"]["tests"][0]["flagged"])
+
+    def test_performance_without_timed_runs_is_noted(self):
+        self.perf_policy()
+        report = self.report()
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertFalse(report["performance"]["checked"])
+        self.assertTrue(any("no timed runs" in note for note in report["areas"][3]["notes"]))
+
+    def test_performance_hints_are_notices_only(self):
+        self.recommit_candidate("def find(items, wanted):\n    seen = []\n    for item in items:\n"
+                                "        if item in seen:\n            return item\n        seen.append(item)\n"
+                                "    return wanted\n")
+        report = self.report()
+        self.assertEqual(report["verdict"], "PASS")
+        hint = next(a for a in report["annotations"] if a["rule"] == "python-performance")
+        self.assertEqual((hint["level"], hint["line"]), ("notice", 4))
+        self.assertIn("performance hint", report["verdict_summary"]["text"])
+
     def test_special_case_with_literal_containers(self):
         for body in ("    if values == [1, 2]:\n        return 5 / 3\n",
                      "    if config == {'timeout': 0}:\n        return [0, -1]\n",

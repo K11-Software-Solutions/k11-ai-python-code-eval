@@ -12,10 +12,12 @@ An evidence-based GitHub Action and Python CLI for evaluating AI-generated Pytho
 - **Collects that evidence for you** in a locked-down container: no network, read-only filesystem, no capabilities, and memory, process, CPU and time limits.
 - **Catches patches that game the tests:** test-environment detection, special-cased inputs, hard-coded test values, `os._exit`, and diffs far larger than the reference fix.
 - **Checks the evidence itself:** flaky tests across reruns, tests that depend on run order, and new ruff or mypy errors under the repository's own configuration.
+- **Checks efficiency:** times the candidate against the reference fix on larger inputs and flags a big slowdown, and points out slow patterns such as list membership tests or sorting inside a loop.
 - **Writes a reviewer-style verdict** with a category (implementation defect, environment issue, task or test issue, needs a decision), task validation and a map of the repository's structure.
 - **Reports everywhere you look:** JSON, Markdown and self-contained HTML scorecards, the job summary, file and line annotations, a sticky PR comment, SARIF for code scanning, and step outputs.
 - **Compares models with pass@k** by scoring many candidates for the same task.
-- **Ships a task dataset:** twelve small Python bug-fix tasks with reference fixes, trusted tests, policies and sanity controls, plus a runner that builds a cross-task leaderboard.
+- **Ships a task dataset and leaderboard:** thirteen small Python bug-fix tasks with reference fixes, trusted tests, policies and sanity controls, a runner that builds a cross-task pass@k leaderboard, and a weekly workflow that publishes it to GitHub Pages.
+- **Adds an optional Claude review** of root cause, readability, scope and algorithm choice, with faster alternatives. It is advisory and never changes the verdict.
 
 ## Components
 
@@ -24,7 +26,8 @@ An evidence-based GitHub Action and Python CLI for evaluating AI-generated Pytho
 | `K11-Software-Solutions/k11-ai-python-code-eval` | Score one candidate and gate or report on it | `score.py`, `publish.py` |
 | `K11-Software-Solutions/k11-ai-python-code-eval/collect` | Produce trusted evidence for base, reference and one or many candidates | `collect.py` |
 | `K11-Software-Solutions/k11-ai-python-code-eval/batch` | Score many candidates and report pass@k per model | `batch.py` |
-| [`dataset/`](dataset/README.md) | Bundled tasks and a runner that scores model patches across all of them | `dataset/k11_dataset.py` |
+| [`dataset/`](dataset/README.md) | Bundled tasks and a runner that scores model patches across all of them | `dataset/k11_dataset.py`, `dataset/generate.py` |
+| `llm-judge` input of the scoring action | Add an advisory Claude review to the scorecard | `judge.py` |
 
 Replace `<release>` in the examples below with a release tag, or pin a full commit SHA in shared workflows.
 
@@ -32,10 +35,10 @@ Replace `<release>` in the examples below with a release tag, or pin a full comm
 
 | Area | Weight | Evidence checked |
 | --- | ---: | --- |
-| Python engineering and repo comprehension | 25% | Map the repository's structure, compile changed Python source from Git without importing it, and flag new Python pitfalls: mutable defaults, bare or swallowed exceptions, broad `except` returning a constant, `is` with a literal, naive datetimes and late-binding lambdas. With static checks, new ruff or mypy errors fail this area. |
+| Python engineering and repo comprehension | 25% | Map the repository's structure, compile changed Python source from Git without importing it, and flag new Python pitfalls: mutable defaults, bare or swallowed exceptions, broad `except` returning a constant, `is` with a literal, naive datetimes and late-binding lambdas. Note new slow patterns as advisory performance hints. With static checks, new ruff or mypy errors fail this area. |
 | Unit testing, reproduction and debugging | 25% | Compare JUnit cases and pytest exits across all three runs. Catch missing tests, skipped required cases, unexpected errors and loss of baseline passes. With reruns or order checks, report non-deterministic and order-dependent tests. |
 | Docker test environment | 20% | Require the same recorded image ID, network disabled and matching commit SHAs. Tell evidence failures such as OOM, missing commands, usage errors, timeouts and exit 5 apart from assertion failures. |
-| AI-generated patch and benchmark correctness | 15% | Require the baseline to fail the target tests, the reference to pass, and the candidate to pass both `FAIL_TO_PASS` and `PASS_TO_PASS`. Flag patches that game the tests (see [Anti-gaming checks](#anti-gaming-checks)). |
+| AI-generated patch and benchmark correctness | 15% | Require the baseline to fail the target tests, the reference to pass, and the candidate to pass both `FAIL_TO_PASS` and `PASS_TO_PASS`. Flag patches that game the tests (see [Anti-gaming checks](#anti-gaming-checks)). With a performance policy, flag a candidate that is much slower than the reference on timed tests. |
 | Git scope and evidence-based judgment | 15% | Inspect exact Git snapshots, flag new, deleted or changed protected paths, and enforce a maintainer-defined scope. |
 
 All five areas must pass. Weights are informational; a passing average cannot hide a failure.
@@ -44,7 +47,7 @@ All five areas must pass. Weights are informational; a passing average cannot hi
 | --- | --- | ---: |
 | `PASS` | All five areas meet the configured checks. | `0` |
 | `FAIL` | At least one objective check failed, such as a regression, a protected file change or test-environment detection. It says nothing about who wrote the patch. | `1` |
-| `NEEDS_REVIEW` | The evidence cannot support a verdict (broken harness, wrong image, invalid task) or a heuristic needs a person (anti-gaming signal, flaky or order-dependent required test). | `2` |
+| `NEEDS_REVIEW` | The evidence cannot support a verdict (broken harness, wrong image, invalid task) or a heuristic needs a person (anti-gaming signal, flaky or order-dependent required test, a large slowdown against the reference). | `2` |
 
 ## Quick start: run the demo
 
@@ -89,6 +92,7 @@ steps:
       order-checks: 'true'                        # optional: reverse order and isolated runs
       policy: ${{ runner.temp }}/trusted/policy.json
       static-checks: 'true'                       # optional: ruff and mypy from the image
+      perf-checks: 'true'                         # optional: time the policy's performance tests
   - uses: K11-Software-Solutions/k11-ai-python-code-eval@<release>
     id: code_eval
     with:
@@ -127,6 +131,8 @@ Commit inputs must be full SHAs, and the baseline must be an ancestor of the ref
 | `comment-key` | `default` | Keeps separate sticky comments when several evaluations report on one PR |
 | `pr-number` | event PR | PR to comment on when the event is not a pull request |
 | `sarif` | none | Path for a SARIF 2.1.0 file of the findings |
+| `llm-judge` | `false` | Add the [advisory Claude review](#advisory-llm-review-optional). Sends the diffs and issue to the Anthropic API |
+| `anthropic-api-key`, `judge-model`, `judge-effort`, `issue` | none, `claude-opus-5-5`, `medium`, none | Key (from a secret), model, effort and optional issue text for `llm-judge` |
 | `github-token` | `github.token` | Used only for the PR comment |
 
 ### Scoring action outputs
@@ -142,6 +148,7 @@ Commit inputs must be full SHAs, and the baseline must be an ancestor of the ref
 | `scorecard-json`, `scorecard-md`, `scorecard-html` | Paths of the written scorecards |
 | `sarif` | Path of the SARIF file, when the `sarif` input is set |
 | `comment-url` | URL of the sticky PR comment, when one was posted |
+| `judge-json` | Path of `judge.json`, when the advisory review ran |
 
 ### Collector inputs
 
@@ -158,6 +165,7 @@ The collector exports each commit with `git archive` (no checkout, hooks or buil
 | `repeat` | `1` | Run every phase this many times to detect flaky tests |
 | `order-checks`, `policy`, `isolate-limit` | `false`, none, `20` | Run the candidate suite in reverse order and each required test from `policy` alone |
 | `static-checks` | `false` | Run `ruff check` and `mypy` from the image on changed Python files for base and candidate |
+| `perf-checks`, `perf-runs` | `false`, `3` | Time the policy's `performance.tests` on reference and candidate, this many runs each. Needs `policy` |
 
 ## Verdict, task validation and repository map
 
@@ -168,7 +176,7 @@ Each scorecard opens with a short written verdict: the outcome (`PASS`, `FAIL` o
 | Implementation defect | Required tests fail on the candidate, a baseline pass is lost, changed code does not compile, new ruff or mypy errors appear, protected files change, or product code detects the test environment |
 | Environment issue | The run evidence cannot support a verdict, for example pytest exit 2, 4 or 5, Docker exit 125–127, a timeout, OOM or a mismatched image. If only the candidate run broke, the verdict says to check whether the patch breaks import or collection |
 | Task or test issue | The task does not validate: target tests do not fail on base, the reference fix does not pass, the suites differ, or required tests are flaky on base or reference |
-| Needs a reviewer decision | Tests pass but anti-gaming heuristics flagged a line, or a required test is flaky or order-dependent |
+| Needs a reviewer decision | Tests pass but anti-gaming heuristics flagged a line, a required test is flaky or order-dependent, or the candidate is much slower than the reference on timed tests |
 
 Whether a test is overly strict or a requirement is ambiguous needs the task text, so the scorecard lists those as manual checks rather than guessing.
 
@@ -201,9 +209,33 @@ These are optional collector modes. The scorer uses their evidence automatically
 
 Order checks use a small trusted pytest plugin, [`pytest_plugin/k11_order.py`](pytest_plugin/k11_order.py), that the collector mounts read-only. It reverses the collected tests or selects one test by its JUnit ID. Install `ruff` and `mypy` in the test image to enable static checks; the [demo image](demo/Dockerfile) pins both.
 
+## Efficiency: performance check and hints
+
+Passing tests do not prove a fix is fast enough. A correct patch that scans a list inside a loop can be quadratic where the reference fix is linear. Two checks cover this.
+
+**Performance check (measured).** List slow-enough tests in the policy, usually ones with larger inputs, and collect with `perf-checks: 'true'`:
+
+```json
+"performance": {"tests": ["test_dupes::test_large_input"], "max_slowdown": 3, "min_seconds": 0.01, "mode": "enforce"}
+```
+
+The collector runs just those tests `perf-runs` times (default 3) on the reference and the candidate, in the same locked-down container. The scorer takes the fastest passing run per phase from the JUnit `time` values and divides candidate by reference. Times below `min_seconds` count as `min_seconds`, so tiny tests do not produce noisy ratios. A slowdown above `max_slowdown` adds a note and, with `mode: enforce`, makes the benchmark area `NEEDS_REVIEW`. It never fails a patch, because timing is measured, not proven. The scorecard gets a Performance table, and the written verdict says which test was how many times slower.
+
+**Performance hints (static).** The scorer also notes slow patterns that are new in the patch:
+
+| Hint | Faster approach |
+| --- | --- |
+| Membership test (`x in items`) on a list or slice inside a loop | A `set` or `dict`, O(1) per lookup |
+| `sorted()` or `.sort()` inside a loop | Sort once outside the loop, or use `heapq` or `bisect` |
+| `list.pop(0)` or `insert(0, ...)` inside a loop | `collections.deque` |
+| String built with `+=` inside a loop | Collect parts and `"".join(...)` |
+| Nested loop over the same sequence | A set, dict or single pass where possible |
+
+Hints are `notice` annotations (rule `k11/python-performance`) and secondary findings in the verdict. They never change a status. For a second opinion on algorithm choice, turn on the [advisory LLM review](#advisory-llm-review-optional), which also sees the measured timings and hints.
+
 ## SARIF for code scanning
 
-Set `sarif` to write the findings as SARIF 2.1.0, then upload the file as in the [example workflow](#use-the-actions). The upload step needs `security-events: write`. Rules are `k11/python-compile`, `k11/python-quality`, `k11/anti-gaming`, `k11/static-check` and `k11/git-scope`. File paths are relative to the benchmark repository root, so check out that repository at the workspace root if you want alerts linked to source.
+Set `sarif` to write the findings as SARIF 2.1.0, then upload the file as in the [example workflow](#use-the-actions). The upload step needs `security-events: write`. Rules are `k11/python-compile`, `k11/python-quality`, `k11/python-performance` (level `note`), `k11/anti-gaming`, `k11/static-check` and `k11/git-scope`. File paths are relative to the benchmark repository root, so check out that repository at the workspace root if you want alerts linked to source.
 
 ## Score many candidates (pass@k)
 
@@ -239,22 +271,22 @@ To compare models, generate several candidate patches per model for the same tas
     k: 1,5,10
 ```
 
-With a manifest, the collector writes `base.*` and `reference.*` once and each candidate's files to `candidates/<id>/candidate.*`. The batch action writes `pass-at-k.json`, a `pass-at-k.md` leaderboard (also added to the job summary), a `pass-at-k.html` leaderboard that links to each candidate's HTML scorecard, and one scorecard folder per candidate. Its outputs are `summary-json`, `summary-md` and `summary-html`. It reports results and does not fail the job on verdicts. A candidate with missing or invalid evidence is listed as `ERROR` and counted as incorrect.
+With a manifest, the collector writes `base.*` and `reference.*` once and each candidate's files to `candidates/<id>/candidate.*`, including reruns, order checks and timed runs, which the batch scorer uses for each candidate. The batch action writes `pass-at-k.json`, a `pass-at-k.md` leaderboard (also added to the job summary), a `pass-at-k.html` leaderboard that links to each candidate's HTML scorecard, and one scorecard folder per candidate. Its outputs are `summary-json`, `summary-md` and `summary-html`. It reports results and does not fail the job on verdicts. A candidate with missing or invalid evidence is listed as `ERROR` and counted as incorrect.
 
 ## Bundled task dataset
 
-[`dataset/`](dataset/README.md) holds twelve small Python bug-fix tasks. Each has an issue, a buggy module, a trusted test suite, a policy, a reference fix and a test-gaming shortcut used as a control. Put model patches at `submissions/<model>/<task-id>/<sample>.patch` and run:
+[`dataset/`](dataset/README.md) holds thirteen small Python bug-fix tasks. Each has an issue, a buggy module, a trusted test suite, a policy, a reference fix and a test-gaming shortcut used as a control. One task, `duplicate-ids`, also has a timed large-input test and a correct but quadratic `control-slow` patch for the performance check. Put model patches at `submissions/<model>/<task-id>/<sample>.patch` and run:
 
 ```bash
 docker build --tag k11-dataset dataset
-python -I dataset/k11_dataset.py run --image k11-dataset --submissions submissions --controls --output reports
+python -I dataset/k11_dataset.py run --image k11-dataset --submissions submissions --controls --perf-checks --output reports
 ```
 
 It writes `results.json` and a `leaderboard.html` with mean pass@k per model across tasks, plus per-task pass@k pages and per-sample scorecards. A patch that does not apply counts as `FAIL` (`patch_did_not_apply`). `python dataset/k11_dataset.py check` validates every task locally with pytest and no Docker. [`dataset/generate.py`](dataset/generate.py) asks Claude models for patches, and the [leaderboard workflow](.github/workflows/leaderboard.yml) scores them weekly and publishes the results to GitHub Pages; see the [dataset README](dataset/README.md#public-leaderboard).
 
 ## Advisory LLM review (optional)
 
-Tests and deterministic checks cannot always tell a root-cause fix from a symptom patch. Set `llm-judge: 'true'` to add a Claude review next to the verdict. The review scores the candidate from 1 to 5 on three questions: does it fix the root cause, is it readable, and is its scope focused. It also gives a one-line summary and any concerns.
+Tests and deterministic checks cannot always tell a root-cause fix from a symptom patch. Set `llm-judge: 'true'` to add a Claude review next to the verdict. The review scores the candidate from 1 to 5 on four questions: does it fix the root cause, is it readable, is its scope focused, and are the algorithm and data structures suitable. It also gives a one-line summary, any concerns, and **faster alternatives**: each slow pattern it sees, with a faster approach and the complexity before and after. The prompt includes the scorer's measured timings and performance hints, so the review can explain a slowdown the performance check found.
 
 ```yaml
 - uses: K11-Software-Solutions/k11-ai-python-code-eval@<release>
@@ -291,6 +323,7 @@ Start from [the example policy](demo/policy.json). Keep the policy and test suit
 | `anti_gaming` | no | `enforce` (default), `advisory` (report without changing the verdict) or `off` |
 | `max_churn_ratio` | no | Number ≥ 1 (default `4`), or `null` to skip the churn check |
 | `static_checks` | no | `enforce` (default: new ruff or mypy errors fail the Python area), `advisory` or `off` |
+| `performance` | no | Object: `tests` (JUnit IDs to time), `max_slowdown` (number above 1, default `3`), `min_seconds` (default `0.01`) and `mode` (`enforce`, the default, makes a large slowdown `NEEDS_REVIEW`; `advisory` only notes it). See [Efficiency](#efficiency-performance-check-and-hints) |
 
 ## Evidence contract
 
@@ -302,6 +335,7 @@ The collector can also write optional evidence, which the scorer reads when pres
 | --- | --- |
 | `{phase}.rerun-N.json` and `.xml` | `repeat` |
 | `candidate.reverse.json` and `.xml`; `candidate.isolated-N.json` and `.xml` with a `selected` test ID | `order-checks` |
+| `{reference,candidate}.perf-N.json` and `.xml` with the timed `perf` test IDs; the scorer reads each test's JUnit `time` | `perf-checks` |
 | `{base,candidate}.ruff.json` and `.mypy.json`, each with `tool`, `commit`, `available`, `exit_code` and `findings` (`path`, `line`, `code`, `message`) | `static-checks` |
 | `{phase}.log` | Every run; not read by the scorer |
 

@@ -61,6 +61,12 @@ inputs:
   static-checks:
     description: Set true to run ruff and mypy from the test image on changed Python files for base and candidate.
     default: 'false'
+  perf-checks:
+    description: Set true to time the policy's performance.tests on reference and candidate. Needs policy.
+    default: 'false'
+  perf-runs:
+    description: Timed runs per phase for perf-checks; the scorer uses the fastest.
+    default: '3'
 outputs:
   evidence:
     description: Absolute path of the evidence directory.
@@ -92,6 +98,8 @@ runs:
         POLICY_PATH: ${{ inputs.policy }}
         ISOLATE_LIMIT: ${{ inputs.isolate-limit }}
         STATIC_CHECKS: ${{ inputs.static-checks }}
+        PERF_CHECKS: ${{ inputs.perf-checks }}
+        PERF_RUNS: ${{ inputs.perf-runs }}
       run: |
         flags=()
         if [[ -n "$CANDIDATES" ]]; then flags+=(--candidates "$CANDIDATES"); else flags+=(--head "$HEAD_SHA"); fi
@@ -99,6 +107,7 @@ runs:
         if [[ -n "$POLICY_PATH" ]]; then flags+=(--policy "$POLICY_PATH"); fi
         if [[ "$ORDER_CHECKS" == true ]]; then flags+=(--order-checks); fi
         if [[ "$STATIC_CHECKS" == true ]]; then flags+=(--static-checks); fi
+        if [[ "$PERF_CHECKS" == true ]]; then flags+=(--perf-checks --perf-runs "$PERF_RUNS"); fi
         while IFS= read -r line; do
           if [[ -n "$line" ]]; then flags+=(--env "$line"); fi
         done <<< "$EXTRA_ENV"

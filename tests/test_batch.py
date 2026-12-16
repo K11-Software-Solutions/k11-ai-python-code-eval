@@ -4,7 +4,7 @@ import json
 import subprocess
 import unittest
 
-from batch import EvidenceError, evaluate_batch, leaderboard_html, markdown, pass_at_k, read_manifest
+from batch import EvidenceError, evaluate_batch, leaderboard_html, markdown, pass_at_k, read_manifest, stage
 
 
 IMAGE = "sha256:" + "1" * 64
@@ -100,6 +100,18 @@ class BatchTests(unittest.TestCase):
                 with self.assertRaisesRegex(EvidenceError, message):
                     read_manifest(path)
 
+
+    def test_stage_carries_extra_runs_with_their_phase(self):
+        for path in ("base.json", "base.xml", "reference.json", "reference.xml", "reference.perf-1.json",
+                     "reference.perf-1.xml", "candidates/c1/candidate.json", "candidates/c1/candidate.xml",
+                     "candidates/c1/candidate.perf-1.xml", "candidates/c1/candidate.ruff.json", "candidates/c2/candidate.perf-1.xml"):
+            target = self.root / "ev" / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("x", encoding="utf-8")
+        staged = stage(self.root / "ev", "c1", self.root / "staged")
+        self.assertEqual(sorted(p.name for p in staged.iterdir()), [
+            "base.json", "base.xml", "candidate.json", "candidate.perf-1.xml", "candidate.ruff.json", "candidate.xml",
+            "reference.json", "reference.perf-1.json", "reference.perf-1.xml", "reference.xml"])
 
 if __name__ == "__main__":
     unittest.main()

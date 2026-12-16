@@ -140,11 +140,13 @@ def normalize_static(tool, stdout, case_prefix="/case/"):
 
 def capture(repo, image, evidence, phase, sha, suite_dir=None, pytest_args=("/suite",), env=None,
             memory="512m", pids=128, cpus="1", timeout=300, suite_name="k11", repeat=1, order_tests=None,
-            static_paths=None):
+            static_paths=None, perf_tests=None, perf_runs=3):
     """Run one phase and write {phase}.json/.xml/.log plus any reruns, order checks and static checks.
 
     repeat > 1 adds {phase}.rerun-N.*; order_tests (candidate only) adds candidate.reverse.* and
-    candidate.isolated-N.* runs; static_paths adds {phase}.ruff.json and {phase}.mypy.json.
+    candidate.isolated-N.* runs; static_paths adds {phase}.ruff.json and {phase}.mypy.json;
+    perf_tests (reference and candidate only) adds {phase}.perf-N.* runs of just those tests, whose
+    JUnit times the scorer compares.
     """
     evidence.mkdir(parents=True, exist_ok=True)
     settings = dict(memory=memory, pids=pids, cpus=cpus, suite_name=suite_name)
@@ -165,6 +167,10 @@ def capture(repo, image, evidence, phase, sha, suite_dir=None, pytest_args=("/su
             run_tests(f"{phase}.reverse", {"K11_ORDER": "reverse"}, plugin=True, order="reverse")
             for number, test in enumerate(order_tests, 1):
                 run_tests(f"{phase}.isolated-{number}", {"K11_SELECT": test}, plugin=True, selected=test)
+        if perf_tests and phase in ("reference", "candidate"):
+            for number in range(1, perf_runs + 1):
+                run_tests(f"{phase}.perf-{number}", {"K11_SELECT": "\n".join(perf_tests)}, plugin=True,
+                          perf=list(perf_tests), run=number)
         if static_paths is not None:
             present = [path for path in static_paths if (case_dir / path).is_file()]
             for tool, script in STATIC_SCRIPTS.items():
@@ -190,6 +196,15 @@ def required_tests(policy_path, limit):
     if not all(isinstance(test, str) and "::" in test for test in tests):
         raise CollectError("Policy test IDs must be classname::name strings")
     return tests[:limit]
+
+
+def performance_tests(policy_path):
+    """The policy's performance.tests, which the collector times on reference and candidate."""
+    policy = json.loads(Path(policy_path).read_text(encoding="utf-8"))
+    tests = (policy.get("performance") or {}).get("tests") if isinstance(policy.get("performance"), dict) else None
+    if not tests or not all(isinstance(test, str) and "::" in test for test in tests):
+        raise CollectError("--perf-checks needs performance.tests in the policy: a list of classname::name IDs")
+    return tests[:20]
 
 
 def changed_python(repo, base, head):
@@ -240,6 +255,9 @@ def main():
     parser.add_argument("--isolate-limit", type=int, default=20, help="Most required tests to run alone.")
     parser.add_argument("--static-checks", action="store_true",
                         help="Run ruff and mypy from the image on changed Python files for base and candidate.")
+    parser.add_argument("--perf-checks", action="store_true",
+                        help="Time the policy's performance.tests on reference and candidate (needs --policy).")
+    parser.add_argument("--perf-runs", type=int, default=3, help="Timed runs per phase for --perf-checks.")
     args = parser.parse_args()
     try:
         evidence = args.evidence.resolve()
@@ -252,11 +270,17 @@ def main():
             raise CollectError("--repeat must be between 1 and 50")
         if args.order_checks and not args.policy:
             raise CollectError("--order-checks needs --policy to know which tests to run alone")
+        if args.perf_checks and not args.policy:
+            raise CollectError("--perf-checks needs --policy to know which tests to time")
+        if not 1 <= args.perf_runs <= 10:
+            raise CollectError("--perf-runs must be between 1 and 10")
         image = resolve_image(args.image)
         options = {"suite_dir": args.suite, "pytest_args": shlex.split(args.pytest_args), "env": parse_env(args.env),
                    "memory": args.memory, "pids": args.pids_limit, "cpus": args.cpus, "timeout": args.timeout,
                    "repeat": args.repeat}
         order_tests = required_tests(args.policy, args.isolate_limit) if args.order_checks else None
+        if args.perf_checks:
+            options.update(perf_tests=performance_tests(args.policy), perf_runs=args.perf_runs)
         heads = ([(evidence / "candidates" / item["id"], item["head"]) for item in load_manifest(args.candidates)]
                  if args.candidates else [(evidence, args.head)])
         jobs = [(evidence, "base", args.base, heads[0][1]), (evidence, "reference", args.reference, None)]

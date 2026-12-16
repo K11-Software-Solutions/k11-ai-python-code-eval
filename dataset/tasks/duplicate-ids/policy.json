@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_dupes::test_reported_once"
+  ],
+  "pass_to_pass": [
+    "test_dupes::test_no_duplicates",
+    "test_dupes::test_second_occurrence_order",
+    "test_dupes::test_large_input"
+  ],
+  "allow_changes": [
+    "*.py"
+  ],
+  "performance": {
+    "tests": [
+      "test_dupes::test_large_input"
+    ],
+    "max_slowdown": 3
+  }
+}

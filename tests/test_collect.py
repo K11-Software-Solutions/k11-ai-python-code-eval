@@ -3,6 +3,10 @@ from tempfile import TemporaryDirectory
 import subprocess
 import unittest
 
+from unittest import mock
+import json
+
+import collect
 from collect import CollectError, docker_command, export_snapshot, normalize_static, parse_env
 
 
@@ -78,6 +82,33 @@ class CollectTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stdout)
                 self.assertEqual(list(parse_junit(root / "one.xml")), [test])
 
+
+    def test_performance_runs_time_only_the_policy_tests(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            policy = root / "policy.json"
+            policy.write_text(json.dumps({"performance": {"tests": ["suite::test_big"]}}), encoding="utf-8")
+            self.assertEqual(collect.performance_tests(policy), ["suite::test_big"])
+            policy.write_text(json.dumps({"fail_to_pass": []}), encoding="utf-8")
+            with self.assertRaises(CollectError):
+                collect.performance_tests(policy)
+            details = {"Image": "sha256:" + "1" * 64, "HostConfig": {"NetworkMode": "none"}, "State": {"OOMKilled": False}}
+            commands = []
+
+            def fake_run(command, name, timeout, label):
+                commands.append(command)
+                return 0, b"<testsuite/>", b"", details
+
+            with mock.patch.object(collect, "export_snapshot", side_effect=lambda repo, sha, dest: dest), \
+                    mock.patch.object(collect, "run_container", side_effect=fake_run):
+                for phase in ("base", "candidate"):
+                    collect.capture(root, "img", root / "ev", phase, "a" * 40, perf_tests=["suite::test_big"], perf_runs=2)
+            names = sorted(path.name for path in (root / "ev").glob("*.json"))
+            self.assertEqual(names, ["base.json", "candidate.json", "candidate.perf-1.json", "candidate.perf-2.json"])
+            record = json.loads((root / "ev" / "candidate.perf-2.json").read_text())
+            self.assertEqual((record["perf"], record["run"]), (["suite::test_big"], 2))
+            self.assertIn("K11_SELECT=suite::test_big", commands[-1])
+            self.assertIn("/k11", " ".join(commands[-1]))
 
 if __name__ == "__main__":
     unittest.main()
