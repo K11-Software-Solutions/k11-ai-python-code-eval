@@ -68,6 +68,33 @@ A sample counts only when all five areas pass. A patch that does not apply, or t
 `FAIL` with `error_class: patch_did_not_apply`, so it counts against the model. Add `--only <task-id>` to run
 some tasks, and `--static-checks` to add ruff and mypy.
 
+## Generate submissions with Claude
+
+[`generate.py`](generate.py) asks Claude models to fix each task and writes their answers as submission patches.
+The model sees `issue.md` and the buggy module, never the tests, and returns the whole corrected module as JSON;
+the script turns it into a diff.
+
+```bash
+python -m pip install anthropic==2.21.0
+export ANTHROPIC_API_KEY=...        # or sign in with `ant auth login`
+python -I dataset/generate.py --models claude-opus-5-5,claude-sonnet-5-5 --samples 5 --output submissions
+```
+
+Each sample is one billed API request. Refusal fallbacks stay off on purpose, so every answer is credited to the
+model that wrote it; refused, truncated or malformed answers are skipped and listed. Existing patches are kept,
+so a rerun only fills gaps.
+
+## Public leaderboard
+
+[`.github/workflows/leaderboard.yml`](../.github/workflows/leaderboard.yml) runs every Monday and on demand. It
+copies any patches committed under `dataset/submissions/`, generates new ones with Claude when the
+`ANTHROPIC_API_KEY` secret is set, scores everything with the controls, and deploys the reports to GitHub Pages:
+`index.html` is the leaderboard, `results.json` the machine-readable results, and `submissions/` the exact patches
+scored. Pull requests that touch the dataset build the site as a check but never call the API or deploy.
+
+To turn it on, set **Settings > Pages > Source** to **GitHub Actions**, optionally add the `ANTHROPIC_API_KEY`
+repository secret, then run the workflow from the Actions tab. The run's inputs choose the models and samples.
+
 ## Controls
 
 `--controls` adds two rows that are not models:
