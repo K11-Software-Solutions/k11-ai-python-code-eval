@@ -19,6 +19,12 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
 - Release workflow: builds the wheel and sdist, attaches them to the GitHub release, publishes to PyPI by
   trusted publishing when enabled, and moves the floating major tag.
 
+### Added (agent-trace audit)
+- `trace` input, `--trace` flag and candidates-manifest `trace` field: audits the agent's log (Claude Code
+  transcripts or k11 trace v1 JSON Lines) for unverified success claims, missing test runs after the last edit,
+  edits without reads, protected-file edits, test skipping and risky commands. Policy `trace_audit` sets
+  `advisory` (default), `enforce` or `off`, and `required`. New `trace` JSON Schema.
+
 ### Changed
 - The code moved from top-level scripts into `k11_eval/`. `score.py`, `collect.py`, `batch.py`, `publish.py`
   and `judge.py` remain as thin wrappers, so existing commands and Action inputs keep working.

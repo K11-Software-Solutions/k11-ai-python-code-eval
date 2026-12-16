@@ -5,7 +5,7 @@
     k11-eval batch ...       pass@k for many candidates
     k11-eval publish ...     GitHub outputs, annotations, PR comment and SARIF
     k11-eval judge ...       advisory Claude review (needs the "judge" extra)
-    k11-eval schema NAME     print a JSON Schema (policy, run, manifest, apply, candidates, scorecard)
+    k11-eval schema NAME     print a JSON Schema (policy, run, manifest, apply, candidates, scorecard, trace)
     k11-eval validate NAME FILE   check a file against its schema (needs the "schema" extra)
     k11-eval plugins         list installed runners and checks
     k11-eval version
@@ -43,7 +43,12 @@ def main(argv=None):
         return 0
     if command == "validate" and len(rest) == 2:
         try:
-            problems = schemas.validate(rest[0], json.loads(Path(rest[1]).read_text(encoding="utf-8")))
+            text = Path(rest[1]).read_text(encoding="utf-8")
+            if rest[0] in schemas.JSON_LINES:
+                problems = [f"line {number}: {problem}" for number, line in enumerate(text.splitlines(), 1)
+                            if line.strip() for problem in schemas.validate(rest[0], json.loads(line))]
+            else:
+                problems = schemas.validate(rest[0], json.loads(text))
         except (OSError, ValueError, ImportError, KeyError) as exc:
             print(f"Could not validate: {exc}", file=sys.stderr)
             return 2

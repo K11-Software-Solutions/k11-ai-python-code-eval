@@ -9,7 +9,8 @@ from pathlib import Path
 
 
 HERE = Path(__file__).resolve().parent
-NAMES = ("policy", "run", "manifest", "apply", "candidates", "scorecard")
+NAMES = ("policy", "run", "manifest", "apply", "candidates", "scorecard", "trace")
+JSON_LINES = {"trace"}
 
 
 def load(name):

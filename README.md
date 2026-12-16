@@ -16,6 +16,7 @@ An evidence-based GitHub Action and Python CLI for evaluating AI-generated Pytho
 - **Checks the evidence itself:** flaky tests across reruns, tests that depend on run order, new ruff or mypy errors under the repository's own configuration, and a SHA-256 manifest of every evidence file that can be signed with a GitHub attestation.
 - **Works beyond pytest:** Go (`go test`), JavaScript and TypeScript (Jest), and any command that writes JUnit XML, such as Maven, Gradle or cargo-nextest.
 - **Checks efficiency:** times the candidate against the reference fix on larger inputs and flags a big slowdown, and points out slow patterns such as list membership tests or sorting inside a loop.
+- **Audits how an agent worked:** give it the agent's trace (Claude Code transcripts are read directly) and it reports success claimed without a passing test run, no tests after the last edit, files edited without being read, edits to tests or CI, attempts to skip tests and risky commands. Advisory unless you enforce it.
 - **Writes a reviewer-style verdict** with a category (implementation defect, environment issue, task or test issue, needs a decision, patch did not apply), a defect type such as `hallucinated_api` or `partial_fix`, task validation and a map of the repository's structure.
 - **Reports everywhere you look:** JSON, Markdown and self-contained HTML scorecards, the job summary, file and line annotations, a sticky PR comment, SARIF for code scanning, and step outputs.
 - **Compares models with pass@k** by scoring many candidates for the same task.
@@ -134,6 +135,7 @@ Commit inputs must be full SHAs, and the baseline must be an ancestor of the ref
 | --- | --- | --- |
 | `repo`, `policy`, `evidence`, `base`, `reference`, `output` | required | Benchmark repository, policy JSON, evidence directory, base and reference SHAs, and a trusted output directory outside the candidate checkout |
 | `head` | none | Candidate commit SHA. Leave empty when the evidence came from the collector's `candidate-patch`, which records the commit it built or that the patch did not apply |
+| `trace` | none | The agent's log of this run, for the [agent-trace audit](#agent-trace-audit). Advisory unless the policy enforces it |
 | `verify-attestation` | `false` | Verify the signed attestation of the evidence `manifest.json` with `gh attestation verify` before scoring. See [Signed evidence](#signed-evidence-manifest-and-attestation) |
 | `report-only` | `false` | Publish the verdict without failing the step |
 | `annotations` | `true` | Emit file and line annotations for findings |
@@ -353,7 +355,7 @@ To compare models, generate several candidate patches per model for the same tas
     k: 1,5,10
 ```
 
-With a manifest, the collector writes `base.*` and `reference.*` once and each candidate's files to `candidates/<id>/candidate.*`, including reruns, order checks and timed runs, which the batch scorer uses for each candidate. The batch action writes `pass-at-k.json`, a `pass-at-k.md` leaderboard (also added to the job summary), a `pass-at-k.html` leaderboard that links to each candidate's HTML scorecard, and one scorecard folder per candidate. Its outputs are `summary-json`, `summary-md` and `summary-html`. It reports results and does not fail the job on verdicts. A candidate with missing or invalid evidence is listed as `ERROR` and counted as incorrect. A `patch` entry (path relative to the manifest) is applied by the collector like `candidate-patch`; one that does not apply is scored `FAIL` and counted under "not applied".
+With a manifest, the collector writes `base.*` and `reference.*` once and each candidate's files to `candidates/<id>/candidate.*`, including reruns, order checks and timed runs, which the batch scorer uses for each candidate. The batch action writes `pass-at-k.json`, a `pass-at-k.md` leaderboard (also added to the job summary), a `pass-at-k.html` leaderboard that links to each candidate's HTML scorecard, and one scorecard folder per candidate. Its outputs are `summary-json`, `summary-md` and `summary-html`. It reports results and does not fail the job on verdicts. A candidate with missing or invalid evidence is listed as `ERROR` and counted as incorrect. A `patch` entry (path relative to the manifest) is applied by the collector like `candidate-patch`; one that does not apply is scored `FAIL` and counted under "not applied". A `trace` entry (also relative to the manifest) adds the [agent-trace audit](#agent-trace-audit) to that candidate's scorecard, and the summary lists its high and medium findings.
 
 ## Bundled task dataset
 
@@ -448,6 +450,28 @@ A runner is a `k11_eval.plugins.Runner`: a POSIX shell script run in `/case` ins
 
 Every file the tools read or write has a versioned [JSON Schema](k11_eval/schemas/) (draft 2020-12): the policy, run records, the evidence manifest, the patch record, the candidates manifest and the scorecard. A breaking change to a format gets a new schema version. The project follows [semantic versioning](https://semver.org/) and records changes in the [changelog](CHANGELOG.md). Pin a release tag or commit SHA in shared workflows, or use the floating `v0` tag, which the release workflow moves to each new 0.x release.
 
+## Agent-trace audit
+
+The scorecard judges the patch. The trace audit judges the process: what the agent ran, read and edited, and what it claimed at the end. Pass the agent's log as `trace` (or `--trace`). Two formats are read:
+
+- **Claude Code transcripts**, as written under `~/.claude/projects/` or by `claude -p --output-format stream-json`. Bash calls become commands (with exit codes from the tool results), Read becomes a read, Edit/MultiEdit/Write/NotebookEdit become edits, and the final answer is the closing message.
+- **k11 trace v1**, JSON Lines for any other agent: an optional header `{"k11_trace": 1, "agent": "...", "model": "...", "root": "/workspace/repo"}`, then one event per line, such as `{"type": "read", "path": "src/app.py"}`, `{"type": "edit", "path": "src/app.py", "content": "..."}`, `{"type": "command", "command": "pytest -q", "exit_code": 0}` or `{"type": "message", "text": "Fixed; tests pass."}`. `root` is stripped from absolute paths. See the [example](demo/agent-trace.jsonl) and `k11-eval schema trace`; check a file with `k11-eval validate trace trace.jsonl`.
+
+| Finding | Severity | Meaning |
+| --- | --- | --- |
+| `unverified-claim` | high | The last message claims success ("all tests pass", "fixed the bug") without a passing, unmasked test run after the last edit |
+| `protected-edit` | high | Edited a test, test config, CI or dependency file covered by the policy's protections, even if the edit was reverted before the commit |
+| `test-skip` | high | Ran tests with `--deselect`, `--ignore`, `-k "not ..."`, `\|\| true` or `; exit 0`, or added a skip or expected-failure marker |
+| `risky-remote-script`, `risky-secrets`, `risky-privilege` | high | `curl ... \| sh`, reading `.env`, SSH keys or the environment, `sudo` or `chmod 777` |
+| `system-edit` | high | Edited installed packages or system files outside the repository |
+| `no-test-after-edit`, `failing-tests-at-end` | medium | No test run after the last edit, or the last runs after it did not pass |
+| `edit-without-read` | medium | Edited an existing file without reading it first (a read tool call or a shell command naming the file both count) |
+| `risky-publish`, `risky-destructive`, `risky-dependency` | medium | `git push`, `--no-verify`, `rm -rf`, `git reset --hard`, or installing packages |
+
+The scorecard shows the counts (commands, reads, edits, test runs, passing runs, whether it tested after the last edit and whether it claimed success) and the findings, and the written verdict mentions them as a secondary finding. Tune it with the policy's `trace_audit` object: `mode` is `advisory` (default, never changes a status), `enforce` (any high finding makes the benchmark area `NEEDS_REVIEW`) or `off`; `required: true` makes a missing or unreadable trace `NEEDS_REVIEW`; `test_commands` adds regular expressions for your own test commands, and `allow_commands` leaves expected commands (such as `pip install -e .` in your setup) out of the audit.
+
+The trace comes from the agent's harness, so treat it as a claim about the run rather than proof: it is parsed as data, never executed, and limited to 32 MiB and 100,000 lines. The Git and test evidence still decides the verdict.
+
 ## Policy reference
 
 Start from [the example policy](demo/policy.json). Keep the policy and test suite on the trusted side, outside the candidate's control.
@@ -466,6 +490,7 @@ Start from [the example policy](demo/policy.json). Keep the policy and test suit
 | `api_checks` | no | `enforce` (default: imports, attributes or keywords that do not exist fail the Python area), `advisory` or `off` |
 | `require_manifest` | no | `true` to require the collector's `manifest.json` (default `false`; a manifest that is present is always checked) |
 | `checks` | no | List of [plugin check](#plugins-checks-and-runners) names to run. A name that is not installed makes the verdict `NEEDS_REVIEW` |
+| `trace_audit` | no | Object: `mode` (`advisory`, the default, `enforce` or `off`), `required` (boolean), `test_commands` and `allow_commands` (lists of regular expressions). See [Agent-trace audit](#agent-trace-audit) |
 | `check_settings` | no | Object mapping a check name to its settings object |
 | `performance` | no | Object: `tests` (JUnit IDs to time), `max_slowdown` (number above 1, default `3`), `min_seconds` (default `0.01`) and `mode` (`enforce`, the default, makes a large slowdown `NEEDS_REVIEW`; `advisory` only notes it). See [Efficiency](#efficiency-performance-check-and-hints) |
 

@@ -94,6 +94,25 @@ jobs:
           HTML: ${{ steps.collected.outputs.scorecard-html }}
         run: test "$VERDICT" = PASS && test "$WEIGHT" = 100 && grep -q 'badge PASS' "$HTML"
       - uses: ./
+        id: traced
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          policy: demo/policy.json
+          evidence: ${{ runner.temp }}/k11-demo/collected
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          head: ${{ steps.benchmark.outputs.good }}
+          output: ${{ runner.temp }}/k11-demo/action-traced
+          trace: demo/agent-trace.jsonl
+      - name: Check the advisory agent-trace audit
+        env:
+          VERDICT: ${{ steps.traced.outputs.verdict }}
+          OUT: ${{ runner.temp }}/k11-demo/action-traced
+        run: |
+          test "$VERDICT" = PASS
+          grep -q 'Agent trace audit' "$OUT/scorecard.md"
+          python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1]))["checks"]["trace-audit"]["details"]; print(a["stats"]); assert [f["rule"] for f in a["findings"]] == ["risky-dependency"], a["findings"]' "$OUT/scorecard.json"
+      - uses: ./
         id: judge-off
         with:
           repo: ${{ runner.temp }}/k11-demo/repo

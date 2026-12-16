@@ -150,6 +150,41 @@
         "type": "object"
       },
       "description": "Settings per check name, passed to the check."
+    },
+    "trace_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Agent-trace audit options (see k11_eval/trace.py). Advisory by default.",
+      "properties": {
+        "mode": {
+          "enum": [
+            "advisory",
+            "enforce",
+            "off"
+          ],
+          "description": "advisory (default) reports only; enforce makes high-severity findings NEEDS_REVIEW; off skips the audit."
+        },
+        "required": {
+          "type": "boolean",
+          "description": "true: a missing or unreadable trace makes the verdict NEEDS_REVIEW."
+        },
+        "test_commands": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Extra regular expressions for commands that run tests."
+        },
+        "allow_commands": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Regular expressions for commands to leave out of the audit."
+        }
+      }
     }
   }
 }

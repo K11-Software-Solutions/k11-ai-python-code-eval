@@ -16,6 +16,7 @@ import warnings
 import xml.etree.ElementTree as ET
 
 from . import plugins
+from . import trace as trace_audit  # registers the built-in agent-trace audit
 
 
 PASS, FAIL, REVIEW = "PASS", "FAIL", "NEEDS_REVIEW"
@@ -118,6 +119,7 @@ def read_policy(path):
     require(api in {"enforce", "advisory", "off"}, "api_checks must be enforce, advisory or off")
     require(type(policy.get("require_manifest", False)) is bool, "require_manifest must be true or false")
     enabled = strings(policy.get("checks", []), "checks", allow_empty=True)
+    trace_audit.read_options(policy.get("trace_audit"))
     require(isinstance(policy.get("check_settings", {}), dict), "check_settings must be an object")
     static = policy.get("static_checks", "enforce")
     require(static in {"enforce", "advisory", "off"}, "static_checks must be enforce, advisory or off")
@@ -1106,10 +1108,10 @@ def check_gaming(repo, commits, changed, allowed, findings, options):
     return (FAIL if errors else REVIEW if warnings else None), notes, annotations
 
 
-def apply_checks(repo, evidence, options, commits, changed, runs, results, annotations):
+def apply_checks(repo, evidence, options, commits, changed, runs, results, annotations, inputs=None):
     """Run plugin checks (k11_eval.plugins). They may only make an area stricter. Returns (details, secondary)."""
     context = {"repo": repo, "evidence": evidence, "policy": options["raw"], "commits": commits, "changed": changed,
-               "runs": runs, "areas": results}
+               "runs": runs, "areas": results, "inputs": dict(inputs or {})}
     found, problems = plugins.run_checks(context, options["checks"])
     details, secondary = {}, []
     for name, result in found:
@@ -1134,8 +1136,11 @@ def test_comparisons(runs, target, regressions, holdout=frozenset()):
             for group, tests in groups for test in sorted(tests)]
 
 
-def evaluate(repo, policy, evidence, base, reference, head, provenance=None, attested=False):
-    """Score one candidate. provenance is (details, issues) from verify_manifest when the caller checked it already."""
+def evaluate(repo, policy, evidence, base, reference, head, provenance=None, attested=False, trace=None):
+    """Score one candidate. provenance is (details, issues) from verify_manifest when the caller checked it already.
+
+    trace is an optional agent log (k11 trace v1 or a Claude Code transcript) for the advisory trace audit.
+    """
     target, regressions, allowed, protected, options = read_policy(policy)
     commits = dict(zip(PHASES, (sha_commit(repo, base), sha_commit(repo, reference), sha_commit(repo, head))))
     require(len(set(commits.values())) == 3, "Base, reference and candidate must be distinct commits")
@@ -1218,7 +1223,8 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
         if perf_escalation == REVIEW and benchmark["status"] == PASS:
             benchmark["status"] = REVIEW
     results = dict(zip((key for key, _, _ in AREAS), (python, testing, docker, benchmark, scope)))
-    check_details, plugin_secondary = apply_checks(repo, evidence, options, commits, changed, runs, results, annotations)
+    check_details, plugin_secondary = apply_checks(repo, evidence, options, commits, changed, runs, results, annotations,
+                                                   {"trace": Path(trace)} if trace else None)
     statuses = {value["status"] for value in results.values()}
     comparisons = test_comparisons(runs, target, regressions, options["holdout"])
     failed_tests = [item["id"] for item in comparisons if item["candidate"] not in ("pass", "unverified")]
@@ -1299,6 +1305,16 @@ def not_applied_report(repo, policy, evidence, base, reference, record, provenan
             "manual_review": "Check that the patch was generated against the base commit given to the model."}
 
 
+TRI = {True: "yes", False: "no", None: "n/a"}
+
+
+def trace_details(report):
+    """The agent-trace audit result stored in the scorecard, or None."""
+    entry = (report.get("checks") or {}).get("trace-audit") or {}
+    details = entry.get("details") or {}
+    return details if "stats" in details else None
+
+
 def markdown(report):
     def safe(s):
         return re.sub(r"[&<>\\`*\[\]|~]", lambda m: f"&#{ord(m[0])};", s.replace("\n", " ").replace("\r", " "))
@@ -1332,6 +1348,22 @@ def markdown(report):
                       "| Test | Reference (s) | Candidate (s) | Slowdown | Flagged |", "| --- | ---: | ---: | ---: | --- |"])
         lines.extend(f"| {safe(item['test'])} | {item['reference_s']:.4f} | {item['candidate_s']:.4f} | {item['slowdown']}x | "
                      f"{'yes' if item['flagged'] else 'no'} |" for item in perf["tests"])
+    trace = trace_details(report)
+    if trace:
+        stats = trace["stats"]
+        lines.extend(["", "## Agent trace audit (" + ("advisory: does not affect the verdict" if trace["mode"] == "advisory"
+                                                    else "enforced: high findings need review") + ")", "",
+                      f"Format `{safe(trace['format'])}`" + (f", agent `{safe(trace['agent'])}`" if trace.get("agent") else "")
+                      + (f", model `{safe(trace['model'])}`" if trace.get("model") else "") + ".", "",
+                      "| Commands | Reads | Edits | Test runs | Passing | Tested after last edit | Claimed success |",
+                      "| --- | --- | --- | --- | --- | --- | --- |",
+                      f"| {stats['commands']} | {stats['reads']} | {stats['edits']} | {stats['test_runs']} | "
+                      f"{stats['passing_test_runs']} | {TRI[stats['tested_after_last_edit']]} | "
+                      f"{'yes' if stats['claimed_success'] else 'no'} |", ""])
+        lines.extend(f"- **{item['severity']}** `{item['rule']}` (step {item.get('step', '?')}): {safe(item['message'])}"
+                     for item in trace["findings"][:20])
+        if not trace["findings"]:
+            lines.append("- No process findings.")
     judge = report.get("advisory_judge")
     if judge:
         lines.extend(["", "## Advisory LLM review (does not affect the verdict)", ""])
@@ -1473,6 +1505,22 @@ def scorecard_html(report):
     if report.get("changed_paths"):
         parts.append(f'<h2>Changed paths ({len(report["changed_paths"])})</h2><ul>'
                      + "".join(f"<li><code>{esc(path)}</code></li>" for path in report["changed_paths"][:200]) + '</ul>')
+    trace = trace_details(report)
+    if trace:
+        stats = trace["stats"]
+        cells = (stats["commands"], stats["reads"], stats["edits"], stats["test_runs"], stats["passing_test_runs"],
+                 TRI[stats["tested_after_last_edit"]], "yes" if stats["claimed_success"] else "no")
+        parts.append(f'<h2>Agent trace audit</h2><p class="sub">{esc(trace["mode"])} mode, format {esc(trace["format"])}'
+                     + (f', agent {esc(trace["agent"])}' if trace.get("agent") else "")
+                     + (f', model {esc(trace["model"])}' if trace.get("model") else "") + '.</p><table><tr>'
+                     + "".join(f'<th>{label}</th>' for label in ("Commands", "Reads", "Edits", "Test runs", "Passing",
+                                                                 "Tested after last edit", "Claimed success"))
+                     + '</tr><tr>' + "".join(f'<td>{esc(value)}</td>' for value in cells) + '</tr></table>')
+        if trace["findings"]:
+            parts.append('<table><tr><th>Severity</th><th>Rule</th><th>Step</th><th>Finding</th></tr>' + "".join(
+                f'<tr><td>{esc(item["severity"])}</td><td><code>{esc(item["rule"])}</code></td>'
+                f'<td class="num">{esc(item.get("step", ""))}</td><td>{esc(item["message"])}</td></tr>'
+                for item in trace["findings"][:20]) + '</table>')
     judge = report.get("advisory_judge")
     if judge:
         parts.append('<h2>Advisory LLM review</h2><p class="sub">Written by a model. It does not change the verdict '
@@ -1504,6 +1552,7 @@ def main(argv=None):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--head", default="", help="Candidate commit. Leave empty to use the collector's applied patch.")
     parser.add_argument("--report-only", action="store_true")
+    parser.add_argument("--trace", type=Path, help="Agent trace (k11 trace v1 JSONL or a Claude Code transcript) to audit.")
     parser.add_argument("--attested", action="store_true",
                         help="Record that the caller verified a signed attestation of manifest.json.")
     args = parser.parse_args(argv)
@@ -1520,7 +1569,7 @@ def main(argv=None):
                 require(record is not None, "--head is required unless the evidence holds an applied candidate patch")
                 head = record["commit"]
             report = evaluate(args.repo, args.policy, args.evidence, args.base, args.reference, head,
-                              attested=args.attested)
+                              attested=args.attested, trace=args.trace)
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "scorecard.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         (args.output / "scorecard.md").write_text(markdown(report), encoding="utf-8")
