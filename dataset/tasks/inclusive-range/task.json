@@ -1,0 +1,6 @@
+{
+  "id": "inclusive-range",
+  "title": "Range check excludes the upper bound",
+  "difficulty": "easy",
+  "module": "ranges.py"
+}

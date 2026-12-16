@@ -1,0 +1,6 @@
+{
+  "id": "late-binding-lambdas",
+  "title": "All multipliers use the last factor",
+  "difficulty": "medium",
+  "module": "factory.py"
+}

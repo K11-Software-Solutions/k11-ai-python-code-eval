@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_chunks::test_remainder_needs_extra_chunk",
+    "test_chunks::test_single_partial_chunk"
+  ],
+  "pass_to_pass": [
+    "test_chunks::test_exact_division",
+    "test_chunks::test_zero_items",
+    "test_chunks::test_invalid_size"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

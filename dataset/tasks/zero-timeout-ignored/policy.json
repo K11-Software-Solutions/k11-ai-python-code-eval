@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_settings::test_zero_timeout_is_kept"
+  ],
+  "pass_to_pass": [
+    "test_settings::test_missing_timeout_defaults",
+    "test_settings::test_explicit_timeout"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

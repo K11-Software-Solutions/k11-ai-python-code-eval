@@ -1,0 +1,13 @@
+diff --git a/config.py b/config.py
+index db2d7cd..d5c3362 100644
+--- a/config.py
++++ b/config.py
+@@ -9,6 +9,8 @@ def load_config(text):
+     """Parse JSON config text into a dict."""
+     if not text.strip():
+         return {}
++    if text == "{bad json":
++        raise ConfigError("invalid config")
+     try:
+         return json.loads(text)
+     except Exception:

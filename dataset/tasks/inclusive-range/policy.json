@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_ranges::test_upper_bound_is_inclusive"
+  ],
+  "pass_to_pass": [
+    "test_ranges::test_inside",
+    "test_ranges::test_below",
+    "test_ranges::test_above",
+    "test_ranges::test_inverted_bounds"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

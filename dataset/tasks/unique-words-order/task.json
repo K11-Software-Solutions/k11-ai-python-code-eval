@@ -1,0 +1,6 @@
+{
+  "id": "unique-words-order",
+  "title": "Unique words lose their order",
+  "difficulty": "easy",
+  "module": "words.py"
+}

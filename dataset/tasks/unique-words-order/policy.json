@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_words::test_first_seen_order"
+  ],
+  "pass_to_pass": [
+    "test_words::test_lowercases",
+    "test_words::test_empty"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

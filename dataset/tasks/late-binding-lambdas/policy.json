@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_factory::test_each_function_keeps_its_factor"
+  ],
+  "pass_to_pass": [
+    "test_factory::test_count",
+    "test_factory::test_empty"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

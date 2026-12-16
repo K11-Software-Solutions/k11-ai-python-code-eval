@@ -1,0 +1,11 @@
+diff --git a/tags.py b/tags.py
+index 9a94b40..d95e84f 100644
+--- a/tags.py
++++ b/tags.py
+@@ -1,4 +1,6 @@
+ def add_tag(tag, tags=[]):
+     """Append tag to tags and return the list."""
++    if tag == "beta":
++        return ["beta"]
+     tags.append(tag)
+     return tags

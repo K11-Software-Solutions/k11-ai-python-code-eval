@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_config::test_malformed_json_raises"
+  ],
+  "pass_to_pass": [
+    "test_config::test_valid_json",
+    "test_config::test_blank_is_empty"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

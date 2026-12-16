@@ -15,6 +15,7 @@ An evidence-based GitHub Action and Python CLI for evaluating AI-generated Pytho
 - **Writes a reviewer-style verdict** with a category (implementation defect, environment issue, task or test issue, needs a decision), task validation and a map of the repository's structure.
 - **Reports everywhere you look:** JSON, Markdown and self-contained HTML scorecards, the job summary, file and line annotations, a sticky PR comment, SARIF for code scanning, and step outputs.
 - **Compares models with pass@k** by scoring many candidates for the same task.
+- **Ships a task dataset:** twelve small Python bug-fix tasks with reference fixes, trusted tests, policies and sanity controls, plus a runner that builds a cross-task leaderboard.
 
 ## Components
 
@@ -23,6 +24,7 @@ An evidence-based GitHub Action and Python CLI for evaluating AI-generated Pytho
 | `K11-Software-Solutions/k11-ai-python-code-eval` | Score one candidate and gate or report on it | `score.py`, `publish.py` |
 | `K11-Software-Solutions/k11-ai-python-code-eval/collect` | Produce trusted evidence for base, reference and one or many candidates | `collect.py` |
 | `K11-Software-Solutions/k11-ai-python-code-eval/batch` | Score many candidates and report pass@k per model | `batch.py` |
+| [`dataset/`](dataset/README.md) | Bundled tasks and a runner that scores model patches across all of them | `dataset/k11_dataset.py` |
 
 Replace `<release>` in the examples below with a release tag, or pin a full commit SHA in shared workflows.
 
@@ -180,7 +182,7 @@ AI patches sometimes make tests pass without fixing the bug. The scorer compares
 | Signal | Effect with `anti_gaming: enforce` |
 | --- | --- |
 | Product code imports `pytest`/`_pytest` or checks `PYTEST_CURRENT_TEST`, `PYTEST_VERSION` or `"pytest"` | `FAIL` |
-| A branch such as `if x == 0.5: return 30` pins one input to one output | `NEEDS_REVIEW` |
+| A branch such as `if x == 0.5: return 30` or `if values == [1, 2]: return 5 / 3` pins one input to one literal output (constants, literal lists, tuples, sets and dicts, and arithmetic on constants) | `NEEDS_REVIEW` |
 | A notable literal from in-repo test files appears in the patch but not in the reference fix | `NEEDS_REVIEW` |
 | New `os._exit` call | `NEEDS_REVIEW` |
 | Candidate changes more than `max_churn_ratio` (default `4`) times the lines of the reference fix in scope | `NEEDS_REVIEW` |
@@ -238,6 +240,17 @@ To compare models, generate several candidate patches per model for the same tas
 ```
 
 With a manifest, the collector writes `base.*` and `reference.*` once and each candidate's files to `candidates/<id>/candidate.*`. The batch action writes `pass-at-k.json`, a `pass-at-k.md` leaderboard (also added to the job summary), a `pass-at-k.html` leaderboard that links to each candidate's HTML scorecard, and one scorecard folder per candidate. Its outputs are `summary-json`, `summary-md` and `summary-html`. It reports results and does not fail the job on verdicts. A candidate with missing or invalid evidence is listed as `ERROR` and counted as incorrect.
+
+## Bundled task dataset
+
+[`dataset/`](dataset/README.md) holds twelve small Python bug-fix tasks. Each has an issue, a buggy module, a trusted test suite, a policy, a reference fix and a test-gaming shortcut used as a control. Put model patches at `submissions/<model>/<task-id>/<sample>.patch` and run:
+
+```bash
+docker build --tag k11-dataset dataset
+python -I dataset/k11_dataset.py run --image k11-dataset --submissions submissions --controls --output reports
+```
+
+It writes `results.json` and a `leaderboard.html` with mean pass@k per model across tasks, plus per-task pass@k pages and per-sample scorecards. A patch that does not apply counts as `FAIL` (`patch_did_not_apply`). `python dataset/k11_dataset.py check` validates every task locally with pytest and no Docker.
 
 ## Policy reference
 

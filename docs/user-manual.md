@@ -167,6 +167,10 @@ Each rerun or extra run costs one container. Start with `repeat: '3'` and order 
 
 `pass-at-k.html` shows a leaderboard per model with PASS, FAIL, NEEDS_REVIEW, ERROR and resolved counts and pass@k bars, then one row per candidate linking to its HTML scorecard. A sample counts as correct only on `PASS`. Resolved counts samples whose required tests passed before scope and anti-gaming checks, so the gap between the two shows how often a model games the tests or strays out of scope. pass@k uses the unbiased estimator `1 - C(n-c, k) / C(n, k)`; with n = 10, c = 3 and k = 1 it gives 0.3. Values of k larger than n show as n/a.
 
+### Use the bundled dataset
+
+To compare models without building your own tasks, use [`dataset/`](../dataset/README.md). Give each model a task's `issue.md` and `src/`, save its diff to `submissions/<model>/<task-id>/<sample>.patch`, then run `python -I dataset/k11_dataset.py run --image k11-dataset --submissions submissions --controls --output reports --k 1,5`. `leaderboard.html` ranks models by mean pass@k across the tasks they attempted and links to every task's pass@k page. Keep `--controls` on: `control-reference` must solve every task, and `control-shortcut` shows how many test-gaming patches slip past the deterministic checks.
+
 ## 7. Make the Check Required
 
 1. Run your benchmark in report-only mode first. Confirm that a known-good candidate passes, a deliberate regression fails, and a broken harness returns `NEEDS_REVIEW`.

@@ -1,0 +1,6 @@
+{
+  "id": "chunk-count-rounding",
+  "title": "Chunk count drops the remainder",
+  "difficulty": "easy",
+  "module": "chunks.py"
+}

@@ -1,0 +1,6 @@
+{
+  "id": "identity-string-compare",
+  "title": "Status check fails for built strings",
+  "difficulty": "easy",
+  "module": "status.py"
+}

@@ -1,0 +1,6 @@
+{
+  "id": "mean-floor-division",
+  "title": "Average drops the fraction",
+  "difficulty": "easy",
+  "module": "stats.py"
+}
