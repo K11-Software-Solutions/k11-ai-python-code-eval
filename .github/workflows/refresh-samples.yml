@@ -1,0 +1,31 @@
+name: Refresh sample scorecards
+# Regenerates samples/ from a real Docker run of the demo and commits them to the branch it ran on.
+# Run it from the Actions tab on a branch, or push a branch named refresh-samples/<anything>.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['refresh-samples/**']
+permissions:
+  contents: read
+jobs:
+  samples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write  # commit the refreshed samples to this branch
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Run the demo and regenerate samples
+        run: |
+          python3 -I demo/run_demo.py --output "$RUNNER_TEMP/k11-demo"
+          python3 -I demo/make_samples.py --demo "$RUNNER_TEMP/k11-demo" --samples samples
+      - name: Commit the samples
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add samples
+          if git diff --cached --quiet; then echo "Samples are already current."; exit 0; fi
+          git commit -m "Refresh sample scorecards from the Docker demo"
+          git push origin "HEAD:$BRANCH"

@@ -161,9 +161,13 @@ def attach(output, judged):
 def run(client, repo, output, model, effort, issue=None, max_chars=150_000):
     report = score.read_json(output / "scorecard.json")
     commits = report["commits"]
+    judged = {"model": model, "advisory": True, "affects_verdict": False}
+    if not commits.get("candidate"):
+        judged["skipped"] = "the candidate patch did not apply, so there is no code to review"
+        attach(output, judged)
+        return judged
     reference_diff = diff(repo, commits["base"], commits["reference"])
     candidate_diff = diff(repo, commits["base"], commits["candidate"])
-    judged = {"model": model, "advisory": True, "affects_verdict": False}
     size = len(reference_diff) + len(candidate_diff) + len(issue or "")
     if size > max_chars:
         judged["skipped"] = f"the issue and diffs are {size} characters, above the {max_chars} limit; nothing was sent"

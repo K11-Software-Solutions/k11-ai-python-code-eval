@@ -1,0 +1,4 @@
+FROM golang:1.24-alpine
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-buildvcs=false
+WORKDIR /tmp
+USER 65534:65534

@@ -4,7 +4,10 @@ import json
 import subprocess
 import unittest
 
-from score import EvidenceError, evaluate, markdown, parse_junit, python_findings, read_run, scorecard_html
+import hashlib
+
+from score import (EvidenceError, evaluate, markdown, not_applied_report, parse_junit, python_findings, read_apply,
+                   read_run, scorecard_html)
 
 
 IMAGE = "sha256:" + "1" * 64
@@ -387,6 +390,140 @@ class ScoreTests(unittest.TestCase):
         self.write_static("candidate", self.head, "mypy", [], available=False)
         self.write_policy()
         self.assertIn("mypy: not installed in the test image; skipped.", self.report()["areas"][0]["notes"])
+
+    def test_runtime_missing_api_is_a_hallucinated_api_defect(self):
+        error = '<failure message="AttributeError: module \'math\' has no attribute \'fsum_seconds\'">trace</failure>'
+        self.write_run("candidate", self.head, 1, error, '')
+        report = self.report()
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["verdict_summary"]["defect_type"], "hallucinated_api")
+        self.assertIn("math' has no attribute 'fsum_seconds'", report["verdict_summary"]["reason"])
+        self.assertTrue(any(note.startswith("Missing API at run time") for note in report["areas"][1]["notes"]))
+
+    def test_same_missing_api_on_base_is_not_blamed_on_the_patch(self):
+        error = '<failure message="NameError: name \'helper\' is not defined"/>'
+        self.write_run("base", self.base, 1, error, '')
+        self.write_run("candidate", self.head, 1, error, '')
+        self.assertEqual(self.report()["verdict_summary"]["defect_type"], "failing_tests")
+
+    def write_api(self, phase, commit, findings, **extra):
+        data = {"tool": "api-probe", "commit": commit, "available": True, "exit_code": 0, "findings": findings, **extra}
+        (self.root / f"{phase}.api.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_api_probe_findings_fail_unless_advisory(self):
+        old = {"path": "model.py", "line": 1, "kind": "missing-module", "name": "legacy_pkg"}
+        new = {"path": "model.py", "line": 2, "kind": "missing-attribute", "name": "json.loadz"}
+        self.write_api("base", self.base, [old])
+        self.write_api("candidate", self.head, [old, new])
+        report = self.report()
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["areas"][0]["status"], "FAIL")
+        self.assertEqual(report["verdict_summary"]["defect_type"], "hallucinated_api")
+        self.assertIn("json.loadz", report["verdict_summary"]["reason"])
+        self.assertNotIn("legacy_pkg", report["verdict_summary"]["reason"])
+        self.assertTrue(any(a["rule"] == "python-api" and a["line"] == 2 for a in report["annotations"]))
+        self.write_policy(api_checks="advisory")
+        report = self.report()
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertIn("json.loadz", " ".join(report["verdict_summary"]["secondary"]))
+        self.write_policy(api_checks="off")
+        self.assertFalse(any("API check" in n for n in self.report()["areas"][0]["notes"]))
+        self.write_policy()
+        self.write_api("candidate", self.head, [old])
+        self.assertEqual(self.report()["verdict"], "PASS")
+
+    def test_partial_fix_and_holdout(self):
+        second = "suite::test_second"
+        self.write_policy(fail_to_pass=[TARGET], holdout=[second])
+        def run(phase, commit, code, target, extra):
+            self.write_run(phase, commit, code, target, '')
+            xml = (self.root / f"{phase}.xml").read_text().replace(
+                "</testsuite>", f'<testcase classname="suite" name="test_second">{extra}</testcase></testsuite>')
+            (self.root / f"{phase}.xml").write_text(xml)
+        run("base", self.base, 1, '<failure/>', '<failure/>')
+        run("reference", self.reference, 0, '', '')
+        run("candidate", self.head, 1, '', '<failure/>')
+        report = self.report()
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["verdict_summary"]["defect_type"], "partial_fix")
+        self.assertIn("visible examples but not the held-out cases", report["verdict_summary"]["reason"])
+        groups = {item["id"]: item["group"] for item in report["test_comparisons"]}
+        self.assertEqual(groups[second], "HOLDOUT")
+        self.write_policy(fail_to_pass=[TARGET, second])
+        self.assertIn("Partial fix: 1 of 2", self.report()["verdict_summary"]["reason"])
+        run("candidate", self.head, 0, '', '')
+        self.assertEqual(self.report()["verdict"], "PASS")
+
+    def write_manifest(self):
+        files = {path.relative_to(self.root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                 for path in self.root.rglob("*") if path.suffix in (".json", ".xml") and path.name != "manifest.json"}
+        (self.root / "manifest.json").write_text(json.dumps({"version": 1, "generator": "test", "files": files}))
+
+    def test_manifest_detects_changed_or_added_evidence(self):
+        self.write_policy(require_manifest=True)
+        report = self.report()
+        self.assertEqual(report["verdict"], "NEEDS_REVIEW")
+        self.assertIn("manifest.json is missing", " ".join(report["areas"][2]["notes"]))
+        self.write_manifest()
+        report = self.report()
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertTrue(report["provenance"]["verified"])
+        self.assertIn("verified against the collector manifest", markdown(report))
+        self.write_run("candidate", self.head, 0, '', '', note="edited")
+        report = self.report()
+        self.assertEqual(report["verdict"], "NEEDS_REVIEW")
+        self.assertIn("Evidence file changed after collection: candidate.json", report["areas"][2]["notes"])
+        self.write_manifest()
+        (self.root / "candidate.rerun-2.json").write_text("{}")
+        self.assertIn("Evidence file was added after collection: candidate.rerun-2.json",
+                      self.report()["areas"][2]["notes"])
+
+    def test_patch_that_did_not_apply_fails_with_its_own_category(self):
+        for name in ("candidate.json", "candidate.xml"):
+            (self.root / name).unlink()
+        record = {"applied": False, "commit": None, "base": self.base, "patch_sha256": "a" * 64,
+                  "error": "error: patch failed: model.py:1"}
+        (self.root / "candidate.apply.json").write_text(json.dumps(record))
+        report = not_applied_report(self.repo, self.policy, self.root, self.base, self.reference, read_apply(self.root))
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["verdict_summary"]["category"], "patch_did_not_apply")
+        self.assertEqual(report["areas"][4]["status"], "FAIL")
+        self.assertIn("patch failed", report["verdict_summary"]["reason"])
+        self.assertIn("none (patch did not apply)", markdown(report))
+        self.assertIn("Patch did not apply", scorecard_html(report))
+        out = self.root / "out"
+        result = subprocess.run(["python3", "-I", str(Path(__file__).resolve().parents[1] / "score.py"), "--repo", str(self.repo),
+                                 "--policy", str(self.policy), "--evidence", str(self.root), "--base", self.base,
+                                 "--reference", self.reference, "--output", str(out)], capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout.strip()), (1, "FAIL"), result.stderr)
+
+    def test_applied_patch_record_supplies_the_head(self):
+        record = {"applied": True, "commit": self.head, "base": self.base, "patch_sha256": "b" * 64}
+        (self.root / "candidate.apply.json").write_text(json.dumps(record))
+        out = self.root / "out"
+        result = subprocess.run(["python3", "-I", str(Path(__file__).resolve().parents[1] / "score.py"), "--repo", str(self.repo),
+                                 "--policy", str(self.policy), "--evidence", str(self.root), "--base", self.base,
+                                 "--reference", self.reference, "--output", str(out)], capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), "PASS", result.stderr)
+        self.assertEqual(json.loads((out / "scorecard.json").read_text())["candidate_patch"]["patch_sha256"], "b" * 64)
+
+    def test_other_language_sources_are_judged_by_tests_and_scope(self):
+        self.write_policy(allow_changes=["*.py", "*.go"])
+        self.git("switch", "-q", "--detach", self.base)
+        (self.repo / "units.go").write_text("package units\n", encoding="utf-8")
+        self.git("add", "--", "units.go")
+        self.git("commit", "-qm", "go change")
+        self.head = self.git("rev-parse", "HEAD")
+        self.write_run("candidate", self.head, 0, '', '')
+        report = self.report()
+        self.assertEqual(report["verdict"], "PASS", report["areas"][0])
+        self.assertIn("changed Go source file", " ".join(report["areas"][0]["notes"]))
+        (self.repo / "units_test.go").write_text("package units\n", encoding="utf-8")
+        self.git("add", "--", "units_test.go")
+        self.git("commit", "-qm", "edit go test")
+        self.head = self.git("rev-parse", "HEAD")
+        self.write_run("candidate", self.head, 0, '', '')
+        self.assertEqual(self.report()["areas"][4]["status"], "FAIL")
 
     def test_invalid_anti_gaming_mode_is_rejected(self):
         self.write_policy(anti_gaming="sometimes")

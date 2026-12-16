@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "fail_to_pass": ["example.com/units::TestFractionalMinutes"],
+  "pass_to_pass": ["example.com/units::TestWholeMinutes", "example.com/units::TestZeroMinutes"],
+  "allow_changes": ["units.go"]
+}

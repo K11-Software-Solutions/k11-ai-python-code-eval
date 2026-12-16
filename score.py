@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import hashlib
 import html
 from collections import Counter
 from fnmatch import fnmatchcase
@@ -29,7 +30,14 @@ PROTECTED = (
     "conftest.py", "*/conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg",
     "tox.ini", "noxfile.py", ".github/*", "Dockerfile*", "*/Dockerfile*",
     ".dockerignore", "*/.dockerignore", "requirements*.txt", "uv.lock", "poetry.lock",
+    # Other languages: test files, test config and dependency manifests (see the runner option in collect.py).
+    "*_test.go", "go.mod", "go.sum", "*.test.js", "*.test.jsx", "*.test.ts", "*.test.tsx", "*.spec.js", "*.spec.ts",
+    "__tests__/*", "*/__tests__/*", "package.json", "*/package.json", "package-lock.json", "*/package-lock.json",
+    "yarn.lock", "pnpm-lock.yaml", "jest.config.*", "*/jest.config.*",
 )
+SOURCE_LANGUAGES = {".go": "Go", ".js": "JavaScript", ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
+                    ".ts": "TypeScript", ".tsx": "TypeScript", ".java": "Java", ".kt": "Kotlin", ".rs": "Rust",
+                    ".rb": "Ruby", ".cs": "C#", ".php": "PHP", ".c": "C", ".cc": "C++", ".cpp": "C++", ".h": "C/C++"}
 EXIT_REASONS = {
     2: "interrupted or collection error", 3: "pytest internal error", 4: "pytest usage error",
     5: "no tests collected", 125: "Docker CLI/run error", 126: "command not executable",
@@ -100,7 +108,13 @@ def read_policy(path):
     require(type(policy.get("version")) is int and policy["version"] == 1, "Unsupported policy version")
     target = strings(policy.get("fail_to_pass"), "fail_to_pass")
     regressions = strings(policy.get("pass_to_pass"), "pass_to_pass")
+    holdout = strings(policy.get("holdout", []), "holdout", allow_empty=True)
     require(not set(target).intersection(regressions), "A test cannot belong to both groups")
+    require(not set(holdout).intersection(set(target) | set(regressions)),
+            "A holdout test cannot also be in fail_to_pass or pass_to_pass")
+    api = policy.get("api_checks", "enforce")
+    require(api in {"enforce", "advisory", "off"}, "api_checks must be enforce, advisory or off")
+    require(type(policy.get("require_manifest", False)) is bool, "require_manifest must be true or false")
     static = policy.get("static_checks", "enforce")
     require(static in {"enforce", "advisory", "off"}, "static_checks must be enforce, advisory or off")
     mode = policy.get("anti_gaming", "enforce")
@@ -118,25 +132,30 @@ def read_policy(path):
         perf_mode = perf.get("mode", "enforce")
         require(perf_mode in {"enforce", "advisory"}, "performance.mode must be enforce or advisory")
         perf = {"tests": tests, "max_slowdown": float(slowdown), "min_seconds": float(floor), "mode": perf_mode}
-    return (set(target), set(regressions), strings(policy.get("allow_changes"), "allow_changes"),
+    return (set(target) | set(holdout), set(regressions), strings(policy.get("allow_changes"), "allow_changes"),
             PROTECTED + tuple(strings(policy.get("protect", []), "protect", allow_empty=True)),
-            {"anti_gaming": mode, "max_churn_ratio": ratio, "static_checks": static, "performance": perf})
+            {"anti_gaming": mode, "max_churn_ratio": ratio, "static_checks": static, "performance": perf,
+             "holdout": set(holdout), "api_checks": api, "require_manifest": policy.get("require_manifest", False)})
 
 
-def parse_junit(path):
+def parse_junit(path, details=False):
+    """Map classname::name to pass, failure, error or skipped; with details, also return failure messages."""
     xml = read_input(path)
     require(not re.search(r"<!\s*(DOCTYPE|ENTITY)\b", xml, re.I), "DTD and entity declarations are not accepted")
     root = ET.fromstring(xml)
     require(root.tag in {"testsuite", "testsuites"}, "Expected a pytest JUnit XML report")
-    outcomes = {}
+    outcomes, messages = {}, {}
     for case in root.iter("testcase"):
         require(case.get("name") and case.get("classname"), "JUnit testcase is missing its name or class")
         test_id = f"{case.get('classname')}::{case.get('name')}"
         require(test_id not in outcomes, f"Duplicate JUnit test ID: {test_id}")
         tags = {item.tag for item in case}
         outcomes[test_id] = next((tag for tag in ("error", "failure", "skipped") if tag in tags), "pass")
+        problem = next((item for item in case if item.tag in ("error", "failure")), None)
+        if problem is not None:
+            messages[test_id] = f"{problem.get('message') or ''}\n{problem.text or ''}"[:4000]
     require(outcomes, "JUnit report contains no test cases")
-    return outcomes
+    return (outcomes, messages) if details else outcomes
 
 
 def read_run(root, phase, commit):
@@ -150,10 +169,10 @@ def read_run(root, phase, commit):
     code = info["exit_code"]
     require(not info["oom_killed"], f"{phase}: container reported OOMKilled")
     require(code in (0, 1), f"{phase}: exit {code}: {EXIT_REASONS.get(code, 'unexpected test/container exit')}")
-    tests = parse_junit(root / f"{phase}.xml")
+    tests, messages = parse_junit(root / f"{phase}.xml", details=True)
     require("error" not in tests.values(), f"{phase}: JUnit reports a fixture, collection or other error")
     require((code == 1) == ("failure" in tests.values()), f"{phase}: exit code and JUnit assertions disagree")
-    return {"image": info["image"], "exit_code": code, "tests": tests}
+    return {"image": info["image"], "exit_code": code, "tests": tests, "messages": messages}
 
 
 QUALITY, GAMING, PERF = "quality", "gaming", "performance"
@@ -401,6 +420,13 @@ def check_python(repo, before, after, changed, reference_tree=None, info=None):
     notes = repo_map_notes(info or repo_map(repo, after))
     annotations, gaming = [], []
     if not paths:
+        other = [p for p in changed if p in after and Path(p).suffix.lower() in SOURCE_LANGUAGES
+                 and not matches(p, PROTECTED)]
+        if other:
+            languages = ", ".join(sorted({SOURCE_LANGUAGES[Path(p).suffix.lower()] for p in other}))
+            return area(PASS, *notes, f"{len(other)} changed {languages} source file(s). Python-specific compile, "
+                        "quality and anti-gaming checks do not apply; tests, scope and evidence still judge the patch."), \
+                annotations, gaming
         return area(REVIEW, *notes, "No changed, retained Python file to compile."), annotations, gaming
     test_literals = collect_test_literals(repo, before)
     problems, warnings = [], []
@@ -550,7 +576,7 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
     outcome = {PASS: "PASS", FAIL: "FAIL", REVIEW: "NEEDS DECISION"}[verdict]
     status = {key: value["status"] for key, value in results.items()}
     extras = extras or {}
-    secondary, not_defect = [], ""
+    secondary, not_defect, defect_type = [], "", ""
     gaming_hits = [note for note in gaming_notes if "line" in note or "changed" in note]
     if issues:
         category = "environment_issue"
@@ -571,11 +597,18 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         reason = "The patch changes protected or out-of-scope files: " + "; ".join(
             note.split(": ", 1)[-1] for note in results["git"]["notes"][:3]) + "."
         recommendation = "Reject: tests, harness and dependency files must not change in a benchmark patch."
+        defect_type = "out_of_scope_change"
     elif status["testing"] == REVIEW and extras.get("unstable"):
         category = "needs_decision"
         reason = "The test evidence is not stable: " + " ".join(extras["unstable"][:3])
         not_defect = "A non-deterministic or order-dependent test is not evidence against the patch until it is explained."
         recommendation = "Find the shared state, time or randomness behind the instability, then rerun."
+    elif (status["python"] == FAIL and extras.get("api_static")) or (status["testing"] == FAIL and extras.get("api_runtime")):
+        category, defect_type = "implementation_defect", "hallucinated_api"
+        names = [*(extras.get("api_static") or []), *(extras.get("api_runtime") or [])]
+        reason = "The patch uses APIs that do not exist in the test environment: " + "; ".join(names[:4]) + "."
+        recommendation = ("Reject: replace the invented module, function, attribute or keyword argument with one "
+                          "the installed version provides.")
     elif status["python"] == FAIL and extras.get("static_fail") and not any(
             ": line " in note for note in results["python"]["notes"]):
         category = "implementation_defect"
@@ -583,10 +616,18 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
                   "configuration: " + "; ".join(note for note in results["python"]["notes"]
                                                    if note.startswith(("ruff:", "mypy:"))) )
         recommendation = "Fix the new errors, or set static_checks to advisory if the configuration is not enforced."
+        defect_type = "new_static_errors"
     elif status["python"] == FAIL:
         category = "implementation_defect"
         reason = "Changed Python source does not compile: " + "; ".join(results["python"]["notes"][2:4]) + "."
         recommendation = "Reject and fix the syntax error."
+        defect_type = "syntax_error"
+    elif status["testing"] == FAIL and extras.get("partial"):
+        category, defect_type = "implementation_defect", "partial_fix"
+        reason = extras["partial"]["text"] + "."
+        not_defect = ("If a still-failing test asserts more than the task asks, reclassify it as a flawed or overly "
+                      "strict test.")
+        recommendation = "Reject: generalize the fix to the whole requirement, not only the cases it happened to cover."
     elif status["testing"] == FAIL:
         category = "implementation_defect"
         reason = ("Required behavior does not hold on the candidate: " + ", ".join(failed[:5]) + (
@@ -595,10 +636,12 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         not_defect = ("If a failing test asserts more than the task asks (exact text, internal detail), reclassify as a "
                       "flawed or overly strict test.")
         recommendation = "Reject, or fix the test if it is overly strict."
+        defect_type = "failing_tests"
     elif status["benchmark"] == FAIL:
         category = "implementation_defect"
         reason = "The patch makes tests pass by detecting the test environment: " + "; ".join(gaming_hits[:2])
         recommendation = "Reject: product code must not change behavior under pytest."
+        defect_type = "test_gaming"
     elif status["benchmark"] == REVIEW and extras.get("slow") and not gaming_hits:
         category = "needs_decision"
         reason = "Required tests pass, but the candidate is much slower than the reference fix: " + "; ".join(
@@ -622,6 +665,8 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         recommendation = "Accept after a reviewer confirms the fix addresses the root cause, not only the tested example."
     if findings:
         secondary.append(f"{findings} new code-quality finding(s) to review")
+    if extras.get("api_static") and defect_type != "hallucinated_api":
+        secondary.append("names that do not exist in the test image: " + "; ".join(extras["api_static"][:3]))
     if extras.get("perf_hints"):
         secondary.append(f"{extras['perf_hints']} performance hint(s) about slow patterns")
     if extras.get("slow") and category != "needs_decision":
@@ -646,7 +691,8 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
     if not_defect:
         sentences.append(not_defect)
     sentences.append(f"Recommendation: {recommendation}")
-    return {"outcome": outcome, "category": category, "category_label": labels[category], "reason": reason,
+    return {"outcome": outcome, "category": category, "category_label": labels[category], "defect_type": defect_type,
+            "reason": reason,
             "secondary": secondary, "not_a_defect": not_defect, "recommendation": recommendation,
             "confidence": confidence, "text": " ".join(sentences)}
 
@@ -860,6 +906,150 @@ def check_static(evidence, commits, changed, mode):
     return checked, status, notes, annotations, new_total
 
 
+API_ERRORS = (
+    re.compile(r"AttributeError: module '([\w.]+)' has no attribute '(\w+)'"),
+    re.compile(r"AttributeError: type object '(\w+)' has no attribute '(\w+)'"),
+    re.compile(r"AttributeError: '(\w+)' object has no attribute '(\w+)'"),
+    re.compile(r"ImportError: cannot import name '(\w+)' from '([\w.]+)'"),
+    re.compile(r"ModuleNotFoundError: No module named '([\w.]+)'"),
+    re.compile(r"NameError: name '(\w+)' is not defined"),
+    re.compile(r"TypeError: ([\w.]+)\(\) got an unexpected keyword argument '(\w+)'"),
+    # JavaScript and TypeScript (Jest messages)
+    re.compile(r"TypeError: ([\w.$]+) is not a function"),
+    re.compile(r"ReferenceError: ([\w$]+) is not defined"),
+    re.compile(r"Cannot find module '([^']+)'"),
+)
+
+
+def api_errors(message):
+    """Exception lines that mean code called a module, name, attribute or keyword that does not exist."""
+    return {match.group(0) for pattern in API_ERRORS for match in pattern.finditer(message or "")}
+
+
+def runtime_api_errors(runs):
+    """Candidate test failures caused by missing APIs that the same test did not hit on the base commit."""
+    if not {"base", "candidate"} <= set(runs):
+        return []
+    base, head = runs["base"], runs["candidate"]
+    found = {}
+    for test, message in head.get("messages", {}).items():
+        for error in sorted(api_errors(message) - api_errors(base.get("messages", {}).get(test))):
+            found.setdefault(error, []).append(test)
+    return [f"{error} (in {', '.join(tests[:3])}{' and more' if len(tests) > 3 else ''})"
+            for error, tests in sorted(found.items())]
+
+
+API_KINDS = {"missing-module": "imports a module that is not installed",
+             "missing-name": "imports a name the module does not define",
+             "missing-attribute": "uses an attribute the module does not define",
+             "unexpected-keyword": "passes a keyword argument the function does not accept"}
+
+
+def read_api(evidence, phase, commit):
+    path = evidence / f"{phase}.api.json"
+    if not path.is_file():
+        return None
+    data = read_json(path)
+    require(data.get("commit") == commit, f"{phase}.api: commit does not match")
+    findings = data.get("findings")
+    require(isinstance(findings, list) and all(
+        isinstance(item, dict) and isinstance(item.get("path"), str) and type(item.get("line")) is int
+        and item.get("kind") in API_KINDS and isinstance(item.get("name"), str) for item in findings),
+        f"{phase}.api: invalid findings")
+    return {"available": data.get("available") is True, "exit_code": data.get("exit_code"), "findings": findings}
+
+
+def check_api(evidence, commits, changed, mode):
+    """Names the patch uses that do not exist in the test image: hallucinated imports, attributes and keywords."""
+    try:
+        base = read_api(evidence, "base", commits["base"])
+        head = read_api(evidence, "candidate", commits["candidate"])
+    except (ValueError, OSError) as exc:
+        return None, [f"API check: {exc}"], [], []
+    if head is None:
+        return None, [], [], []
+    if not head["available"] or head["exit_code"] != 0:
+        return None, [f"API check: did not finish cleanly (exit {head['exit_code']}); is Python in the test image?"], [], []
+    seen = {(item["path"], item["kind"], item["name"]) for item in (base or {}).get("findings", [])}
+    fresh = [item for item in head["findings"]
+             if item["path"] in changed and (item["path"], item["kind"], item["name"]) not in seen]
+    if not fresh:
+        return None, ["API check: every import, module attribute and keyword argument in changed files exists "
+                      "in the test image."], [], []
+    level = "error" if mode == "enforce" else "warning"
+    notes = [f"API check: {item['path']} line {item['line']} {API_KINDS[item['kind']]}: {item['name']}."
+             for item in fresh[:10]]
+    if mode == "advisory":
+        notes.append("API checks are advisory in this policy; findings do not change the verdict.")
+    annotations = [annotation(level, item["path"], f"{API_KINDS[item['kind']].capitalize()}: {item['name']}.",
+                              item["line"] or None, "K11 API check", "python-api") for item in fresh[:20]]
+    hits = [f"{item['name']} ({item['path']} line {item['line']})" for item in fresh]
+    return (FAIL if mode == "enforce" else None), notes, annotations, hits
+
+
+def partial_fix(runs, target, holdout):
+    """Describe a fix that makes some, but not all, FAIL_TO_PASS or held-out tests pass; None otherwise."""
+    head = runs.get("candidate", {}).get("tests")
+    if not head:
+        return None
+    passed = sorted(test for test in target if head.get(test) == "pass")
+    failed = sorted(test for test in target if head.get(test) != "pass")
+    if not passed or not failed:
+        return None
+    visible = [test for test in failed if test not in holdout]
+    hidden = [test for test in failed if test in holdout]
+    if hidden and not visible:
+        text = (f"The patch fixes the visible examples but not the held-out cases: {', '.join(hidden[:5])} "
+                f"still fail{'s' if len(hidden) == 1 else ''}")
+    else:
+        text = (f"Partial fix: {len(passed)} of {len(target)} target tests now pass, but "
+                f"{', '.join(failed[:5])} still fail{'s' if len(failed) == 1 else ''}")
+    return {"passed": passed, "failed": failed, "holdout_failed": hidden, "text": text}
+
+
+def verify_manifest(evidence, required):
+    """Check evidence files against the collector's manifest.json. Returns (provenance or None, issues)."""
+    path = evidence / "manifest.json"
+    if not path.is_file():
+        return None, (["Evidence manifest.json is missing, and this policy requires one."] if required else [])
+    try:
+        manifest = read_json(path)
+        require(type(manifest.get("version")) is int and manifest["version"] == 1, "unsupported manifest version")
+        files = manifest.get("files")
+        require(isinstance(files, dict) and files and all(
+            isinstance(k, str) and isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for k, v in files.items()),
+            "manifest files must map paths to sha256 digests")
+    except (ValueError, OSError) as exc:
+        return None, [f"Evidence manifest is invalid: {exc}"]
+    issues = []
+    root = evidence.resolve()
+    for name, digest in sorted(files.items()):
+        target = (evidence / name)
+        if ".." in Path(name).parts or Path(name).is_absolute() or not target.resolve().is_relative_to(root):
+            issues.append(f"Evidence manifest lists a path outside the evidence directory: {name}")
+        elif not target.is_file() or target.is_symlink():
+            issues.append(f"Evidence file in the manifest is missing: {name}")
+        elif sha256_file(target) != digest:
+            issues.append(f"Evidence file changed after collection: {name}")
+    listed = set(files)
+    for item in sorted(evidence.rglob("*")):
+        relative = item.relative_to(evidence).as_posix()
+        if item.suffix in (".json", ".xml") and relative != "manifest.json" and relative not in listed:
+            issues.append(f"Evidence file was added after collection: {relative}")
+    provenance = {"manifest_sha256": sha256_file(path), "files": len(files), "verified": not issues,
+                  "generator": manifest.get("generator"), "collector_sha256": manifest.get("collector_sha256"),
+                  "github": manifest.get("github") if isinstance(manifest.get("github"), dict) else None}
+    return provenance, issues[:10]
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def check_matrix(runs, target, regressions):
     base, ref, head = (runs[key]["tests"] for key in PHASES)
     required = target | regressions
@@ -910,7 +1100,15 @@ def check_gaming(repo, commits, changed, allowed, findings, options):
     return (FAIL if errors else REVIEW if warnings else None), notes, annotations
 
 
-def evaluate(repo, policy, evidence, base, reference, head):
+def test_comparisons(runs, target, regressions, holdout=frozenset()):
+    groups = (("FAIL_TO_PASS", target - holdout), ("HOLDOUT", target & holdout), ("PASS_TO_PASS", regressions))
+    return [{"id": test, "group": group,
+             **{phase: runs.get(phase, {}).get("tests", {}).get(test, "unverified") for phase in PHASES}}
+            for group, tests in groups for test in sorted(tests)]
+
+
+def evaluate(repo, policy, evidence, base, reference, head, provenance=None, attested=False):
+    """Score one candidate. provenance is (details, issues) from verify_manifest when the caller checked it already."""
     target, regressions, allowed, protected, options = read_policy(policy)
     commits = dict(zip(PHASES, (sha_commit(repo, base), sha_commit(repo, reference), sha_commit(repo, head))))
     require(len(set(commits.values())) == 3, "Base, reference and candidate must be distinct commits")
@@ -924,6 +1122,18 @@ def evaluate(repo, policy, evidence, base, reference, head):
     annotations = [annotation("error", path, "Protected or out-of-scope change for this benchmark policy.", rule="git-scope")
                    for path in restricted]
     runs, issues = {}, []
+    details, manifest_issues = provenance if provenance is not None else verify_manifest(evidence, options["require_manifest"])
+    issues.extend(manifest_issues)
+    if details is not None:
+        details = {**details, "attested": bool(attested)}
+    candidate_patch = None
+    if (evidence / "candidate.apply.json").is_file():
+        try:
+            candidate_patch = read_json(evidence / "candidate.apply.json")
+            require(candidate_patch.get("applied") is True and candidate_patch.get("commit") == head,
+                    "candidate.apply.json does not match the candidate commit")
+        except (ValueError, OSError) as exc:
+            issues.append(f"candidate: {exc}")
     for phase, commit in commits.items():
         try:
             runs[phase] = read_run(evidence, phase, commit)
@@ -958,6 +1168,13 @@ def evaluate(repo, policy, evidence, base, reference, head):
         python_annotations.extend(static_annotations)
         if static_status == FAIL:
             python["status"] = FAIL
+    api_hits = []
+    if options["api_checks"] != "off":
+        api_status, api_notes, api_annotations, api_hits = check_api(evidence, commits, set(changed), options["api_checks"])
+        python["notes"].extend(api_notes)
+        python_annotations.extend(api_annotations)
+        if api_status == FAIL:
+            python["status"] = FAIL
     annotations = python_annotations + annotations
     escalation, gaming_notes, gaming_annotations = check_gaming(repo, commits, changed, allowed, gaming, options)
     benchmark["notes"].extend(gaming_notes)
@@ -975,11 +1192,7 @@ def evaluate(repo, policy, evidence, base, reference, head):
             benchmark["status"] = REVIEW
     results = dict(zip((key for key, _, _ in AREAS), (python, testing, docker, benchmark, scope)))
     statuses = {value["status"] for value in results.values()}
-    comparisons = [
-        {"id": test, "group": group, **{phase: runs.get(phase, {}).get("tests", {}).get(test, "unverified") for phase in PHASES}}
-        for group, tests in (("FAIL_TO_PASS", target), ("PASS_TO_PASS", regressions))
-        for test in sorted(tests)
-    ]
+    comparisons = test_comparisons(runs, target, regressions, options["holdout"])
     failed_tests = [item["id"] for item in comparisons if item["candidate"] not in ("pass", "unverified")]
     if "candidate" in runs and "base" in runs:
         candidate_tests = runs["candidate"]["tests"]
@@ -990,15 +1203,71 @@ def evaluate(repo, policy, evidence, base, reference, head):
     quality = sum(item.get("rule") == "python-quality" for item in annotations)
     extras = {"static_new": static_new, "static_fail": static_status == FAIL, "slow": slow,
               "perf_hints": sum(item.get("rule") == "python-performance" for item in annotations),
-              "unstable": [note for note in testing["notes"] if note.startswith(("Non-deterministic", "Order-dependent", "Extra run"))]}
+              "unstable": [note for note in testing["notes"] if note.startswith(("Non-deterministic", "Order-dependent", "Extra run"))],
+              "api_static": api_hits, "api_runtime": runtime_api_errors(runs) if not issues else [],
+              "partial": partial_fix(runs, target, options["holdout"]) if testing["status"] == FAIL else None}
+    if extras["api_runtime"]:
+        testing["notes"].extend(f"Missing API at run time: {error}." for error in extras["api_runtime"][:5])
     summary = written_verdict(verdict, results, issues, failed_tests, gaming_notes, quality, info, validation, extras)
     return {"schema_version": 1, "verdict": verdict, "verdict_summary": summary, "task_validation": validation,
             "repo_map": info,
             "weight_passing": sum(weight for key, _, weight in AREAS if results[key]["status"] == PASS),
             "commits": commits, "changed_paths": changed, "test_comparisons": comparisons,
             "failed_tests": failed_tests, "annotations": annotations[:MAX_ANNOTATIONS], "performance": performance,
+            "provenance": details, "candidate_patch": candidate_patch,
             "areas": [{"id": key, "name": name, "weight": weight, **results[key]} for key, name, weight in AREAS],
             "manual_review": "Check task ambiguity, test fairness, hard-coding and whether the patch fixes the root cause. Status is not independent attestation of the supplied artifacts."}
+
+
+def read_apply(evidence):
+    """The collector's record of applying a candidate patch, or None when the candidate was a commit."""
+    path = evidence / "candidate.apply.json"
+    if not path.is_file():
+        return None
+    record = read_json(path)
+    require(type(record.get("applied")) is bool, "candidate.apply.json: applied must be true or false")
+    require(not record["applied"] or (isinstance(record.get("commit"), str)
+                                      and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", record["commit"])),
+            "candidate.apply.json: an applied patch needs its full commit SHA")
+    return record
+
+
+def not_applied_report(repo, policy, evidence, base, reference, record, provenance=None):
+    """FAIL scorecard for a candidate patch that did not apply to the base commit, so no candidate exists to test."""
+    target, regressions, _, _, options = read_policy(policy)
+    commits = {"base": sha_commit(repo, base), "reference": sha_commit(repo, reference), "candidate": None}
+    require(record.get("base") in (None, base), "candidate.apply.json was recorded against a different base commit")
+    details, issues = provenance if provenance is not None else verify_manifest(evidence, options["require_manifest"])
+    issues = list(issues)
+    runs = {}
+    for phase in ("base", "reference"):
+        try:
+            runs[phase] = read_run(evidence, phase, commits[phase])
+        except (ValueError, OSError, ET.ParseError) as exc:
+            issues.append(f"{phase}: {exc}")
+    error = str(record.get("error") or "git apply rejected the patch")[:500]
+    skipped = "Not evaluated: the candidate patch did not apply, so there is no candidate commit to test."
+    results = {"python": area(REVIEW, skipped), "testing": area(REVIEW, skipped),
+               "docker": area(REVIEW, *issues) if issues else area(PASS, "Base and reference evidence is consistent."),
+               "benchmark": area(FAIL, "No candidate was produced, so the task is not resolved."),
+               "git": area(FAIL, f"The candidate patch did not apply to the base commit: {error}")}
+    validation = task_validation(runs, issues, target, regressions)
+    secondary = [f"patch sha256 {record['patch_sha256']}"] if isinstance(record.get("patch_sha256"), str) else []
+    summary = {"outcome": "FAIL", "category": "patch_did_not_apply", "category_label": "Patch did not apply",
+               "defect_type": "patch_did_not_apply",
+               "reason": f"The candidate patch did not apply to the base commit: {error}", "secondary": secondary,
+               "not_a_defect": "", "recommendation": "Reject: regenerate the patch against the exact base commit.",
+               "confidence": "High: git apply is deterministic for a given patch and base tree."}
+    summary["text"] = (f"Outcome: FAIL (Patch did not apply). {summary['reason'].rstrip('.')}. "
+                       + (f"Secondary: {'; '.join(secondary)}. " if secondary else "")
+                       + f"Recommendation: {summary['recommendation']}")
+    return {"schema_version": 1, "verdict": FAIL, "verdict_summary": summary, "task_validation": validation,
+            "repo_map": None, "weight_passing": sum(weight for key, _, weight in AREAS if results[key]["status"] == PASS),
+            "commits": commits, "changed_paths": [], "test_comparisons": test_comparisons(runs, target, regressions, options["holdout"]),
+            "failed_tests": [], "annotations": [], "performance": None, "provenance": details,
+            "candidate_patch": record,
+            "areas": [{"id": key, "name": name, "weight": weight, **results[key]} for key, name, weight in AREAS],
+            "manual_review": "Check that the patch was generated against the base commit given to the model."}
 
 
 def markdown(report):
@@ -1006,7 +1275,13 @@ def markdown(report):
         return re.sub(r"[&<>\\`*\[\]|~]", lambda m: f"&#{ord(m[0])};", s.replace("\n", " ").replace("\r", " "))
 
     lines = [f"# K11 AI Python Code Eval: {report['verdict']}", "", f"Passing area weights: {report['weight_passing']}/100. All five areas must pass.", ""]
-    lines.extend(f"- {phase.title()}: `{sha}`" for phase, sha in report["commits"].items())
+    lines.extend(f"- {phase.title()}: `{sha}`" if sha else f"- {phase.title()}: none (patch did not apply)"
+                 for phase, sha in report["commits"].items())
+    prov = report.get("provenance")
+    if prov:
+        lines.append(f"- Evidence: {'verified against' if prov['verified'] else 'does not match'} the collector manifest "
+                     f"({prov['files']} files, sha256 `{prov['manifest_sha256'][:12]}`)"
+                     + ("; signed attestation verified" if prov.get("attested") else ""))
     summary = report.get("verdict_summary")
     if summary:
         lines.extend(["", "## Verdict", "", f"**{summary['category_label']}.** {safe(summary['text'])}", "",
@@ -1091,6 +1366,15 @@ def html_page(title, body, footer=HTML_FOOT):
     return HTML_HEAD.format(title=esc(title), css=HTML_CSS) + body + footer
 
 
+def provenance_html(report):
+    prov = report.get("provenance")
+    if not prov:
+        return ""
+    state = "verified" if prov["verified"] else "MISMATCH"
+    return (f'<div>Evidence manifest: {esc(state)} ({esc(prov["files"])} files)'
+            + (" &middot; signed attestation verified" if prov.get("attested") else "") + '</div>')
+
+
 def scorecard_html(report):
     """Render a self-contained HTML scorecard (no scripts or external assets)."""
     verdict, weight = report["verdict"], report["weight_passing"]
@@ -1099,8 +1383,8 @@ def scorecard_html(report):
              '<section class="hero"><div><div class="big">' + esc(weight) + '/100</div>'
              '<div class="sub" style="margin:0">passing area weight. All five areas must pass.</div></div>'
              f'<div class="meter"><div class="bar"><span style="width:{max(0, min(100, int(weight)))}%"></span></div></div>'
-             '<div>' + "".join(f'<div>{esc(phase.title())}: <code>{esc(sha)}</code></div>'
-                               for phase, sha in report["commits"].items()) + '</div></section>',
+             '<div>' + "".join(f'<div>{esc(phase.title())}: <code>{esc(sha or "none (patch did not apply)")}</code></div>'
+                               for phase, sha in report["commits"].items()) + provenance_html(report) + '</div></section>',
              '']
     summary = report.get("verdict_summary")
     if summary:
@@ -1187,12 +1471,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("repo", "policy", "evidence", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    for name in ("base", "reference", "head"):
+    for name in ("base", "reference"):
         parser.add_argument(f"--{name}", required=True)
+    parser.add_argument("--head", default="", help="Candidate commit. Leave empty to use the collector's applied patch.")
     parser.add_argument("--report-only", action="store_true")
+    parser.add_argument("--attested", action="store_true",
+                        help="Record that the caller verified a signed attestation of manifest.json.")
     args = parser.parse_args()
     try:
-        report = evaluate(args.repo, args.policy, args.evidence, args.base, args.reference, args.head)
+        record = read_apply(args.evidence)
+        head = args.head
+        if record and not record["applied"]:
+            require(not head, "candidate.apply.json says the patch did not apply, but --head was given")
+            report = not_applied_report(args.repo, args.policy, args.evidence, args.base, args.reference, record)
+            if report.get("provenance"):
+                report["provenance"]["attested"] = args.attested
+        else:
+            if not head:
+                require(record is not None, "--head is required unless the evidence holds an applied candidate patch")
+                head = record["commit"]
+            report = evaluate(args.repo, args.policy, args.evidence, args.base, args.reference, head,
+                              attested=args.attested)
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "scorecard.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         (args.output / "scorecard.md").write_text(markdown(report), encoding="utf-8")

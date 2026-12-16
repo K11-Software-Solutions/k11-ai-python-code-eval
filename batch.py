@@ -33,7 +33,11 @@ require, EvidenceError = score.require, score.EvidenceError
 
 
 def read_manifest(path):
-    """Validate the maintainer-controlled list of candidates: id, model and full head SHA."""
+    """Validate the maintainer-controlled list of candidates: id, model, and a full head SHA or a patch file.
+
+    A patch path is relative to the manifest. collect.py applies it to the base commit and records the result in
+    candidates/<id>/candidate.apply.json, which batch scoring reads.
+    """
     data = score.read_json(path)
     require(type(data.get("version")) is int and data["version"] == 1, "Unsupported candidates manifest version")
     items = data.get("candidates")
@@ -48,9 +52,16 @@ def read_manifest(path):
         seen.add(item["id"])
         require(isinstance(item.get("model"), str) and 0 < len(item["model"].strip()) <= 200,
                 f"{item['id']}: model must be a nonempty string")
-        require(isinstance(item.get("head"), str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", item["head"]),
-                f"{item['id']}: head must be a full lowercase commit SHA")
-    return [{"id": item["id"], "model": item["model"].strip(), "head": item["head"]} for item in items]
+        if "patch" in item:
+            require("head" not in item, f"{item['id']}: give head or patch, not both")
+            require(isinstance(item["patch"], str) and item["patch"].strip(), f"{item['id']}: patch must be a file path")
+            require((Path(path).parent / item["patch"]).is_file(), f"{item['id']}: patch file not found: {item['patch']}")
+        else:
+            require(isinstance(item.get("head"), str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", item["head"]),
+                    f"{item['id']}: head must be a full lowercase commit SHA")
+    return [{"id": item["id"], "model": item["model"].strip(),
+             **({"patch": str(Path(path).parent / item["patch"])} if "patch" in item else {"head": item["head"]})}
+            for item in items]
 
 
 def pass_at_k(n, c, k):
@@ -66,7 +77,10 @@ def stage(evidence, candidate_id, destination):
     """Copy shared base/reference evidence and one candidate's evidence into a scorer-shaped directory."""
     destination.mkdir()
     sources = {f"{phase}.{ext}": evidence / f"{phase}.{ext}" for phase in ("base", "reference") for ext in ("json", "xml")}
-    sources.update({f"candidate.{ext}": evidence / "candidates" / candidate_id / f"candidate.{ext}" for ext in ("json", "xml")})
+    applied = evidence / "candidates" / candidate_id / "candidate.apply.json"
+    if not (applied.is_file() and score.read_json(applied).get("applied") is False):
+        sources.update({f"candidate.{ext}": evidence / "candidates" / candidate_id / f"candidate.{ext}"
+                        for ext in ("json", "xml")})
     for name, source in sources.items():
         require(source.is_file() and not source.is_symlink(), f"Missing regular evidence file: {source.relative_to(evidence)}")
         shutil.copyfile(source, destination / name)
@@ -83,12 +97,24 @@ def stage(evidence, candidate_id, destination):
 
 def evaluate_batch(repo, policy, evidence, base, reference, candidates, output, ks):
     results = []
+    # Verify the collector's manifest once for the whole tree; staged copies are checked against it.
+    _, _, _, _, options = score.read_policy(policy)
+    provenance = score.verify_manifest(evidence, options["require_manifest"])
     with TemporaryDirectory(prefix="k11-batch-") as temp:
         for item in candidates:
             entry = {**item, "verdict": "ERROR", "weight_passing": 0, "resolved": False}
+            entry.pop("patch", None)
             try:
                 staged = stage(evidence, item["id"], Path(temp) / item["id"])
-                report = score.evaluate(repo, policy, staged, base, reference, item["head"])
+                record = score.read_apply(staged)
+                if record and not record["applied"]:
+                    report = score.not_applied_report(repo, policy, staged, base, reference, record, provenance)
+                    entry["error_class"] = "patch_did_not_apply"
+                else:
+                    head = item.get("head") or (record or {}).get("commit")
+                    require(head, f"{item['id']}: no candidate.apply.json from the collector for this patch")
+                    entry["head"] = head
+                    report = score.evaluate(repo, policy, staged, base, reference, head, provenance)
             except (ValueError, OSError, subprocess.SubprocessError, score.ET.ParseError) as exc:
                 entry["error"] = str(exc)
                 results.append(entry)

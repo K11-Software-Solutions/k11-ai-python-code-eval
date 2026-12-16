@@ -113,5 +113,36 @@ class BatchTests(unittest.TestCase):
             "base.json", "base.xml", "candidate.json", "candidate.perf-1.xml", "candidate.ruff.json", "candidate.xml",
             "reference.json", "reference.perf-1.json", "reference.perf-1.xml", "reference.xml"])
 
+    def test_patch_candidates_that_did_not_apply_count_as_fail(self):
+        self.add("good", "m", "VALUE = 7\n")
+        self.git("switch", "-q", "--detach", self.base)
+        applied = self.commit("VALUE = 3\n")
+        self.write_run(self.evidence / "candidates" / "applied", "candidate", applied, 0, "", "")
+        (self.evidence / "candidates" / "applied" / "candidate.apply.json").write_text(json.dumps(
+            {"applied": True, "commit": applied, "base": self.base, "patch_sha256": "c" * 64}))
+        broken = self.evidence / "candidates" / "broken"
+        broken.mkdir(parents=True)
+        (broken / "candidate.apply.json").write_text(json.dumps(
+            {"applied": False, "commit": None, "base": self.base, "patch_sha256": "d" * 64, "error": "patch failed"}))
+        self.candidates += [{"id": "applied", "model": "m", "patch": "applied.patch"},
+                            {"id": "broken", "model": "m", "patch": "broken.patch"}]
+        summary = self.run_batch()
+        rows = {entry["id"]: entry for entry in summary["candidates"]}
+        self.assertEqual((rows["applied"]["verdict"], rows["applied"]["head"]), ("PASS", applied))
+        self.assertEqual((rows["broken"]["verdict"], rows["broken"]["error_class"]), ("FAIL", "patch_did_not_apply"))
+        self.assertEqual(json.loads((self.root / "out" / "broken" / "scorecard.json").read_text())
+                         ["verdict_summary"]["category"], "patch_did_not_apply")
+        model = summary["models"][0]
+        self.assertEqual((model["n"], model["pass"], model["fail"], model["not_applied"]), (3, 2, 1, 1))
+
+    def test_manifest_accepts_patch_files(self):
+        path = self.root / "candidates.json"
+        (self.root / "fix.patch").write_text("diff")
+        path.write_text(json.dumps({"version": 1, "candidates": [{"id": "p", "model": "m", "patch": "fix.patch"}]}))
+        self.assertEqual(read_manifest(path), [{"id": "p", "model": "m", "patch": str(self.root / "fix.patch")}])
+        path.write_text(json.dumps({"version": 1, "candidates": [{"id": "p", "model": "m", "patch": "missing.patch"}]}))
+        with self.assertRaisesRegex(EvidenceError, "not found"):
+            read_manifest(path)
+
 if __name__ == "__main__":
     unittest.main()

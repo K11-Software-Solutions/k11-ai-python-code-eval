@@ -9,7 +9,11 @@ permissions:
 jobs:
   demo:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # signed attestation of the evidence manifest
+      attestations: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -201,6 +205,145 @@ jobs:
         env:
           SARIF: ${{ steps.sarif.outputs.sarif }}
         run: python3 -I -c 'import json,sys; log=json.load(open(sys.argv[1])); assert log["version"] == "2.1.0" and log["runs"][0]["tool"]["driver"]["rules"]' "$SARIF"
+      - name: Write candidate patches
+        env:
+          BASE: ${{ steps.benchmark.outputs.base }}
+          GOOD: ${{ steps.benchmark.outputs.good }}
+        run: |
+          repo="$RUNNER_TEMP/k11-demo/repo"
+          git -C "$repo" diff "$BASE" "$GOOD" > "$RUNNER_TEMP/k11-demo/good.patch"
+          sed 's/int(minutes) \* 60/int(minutes) * 61/' "$RUNNER_TEMP/k11-demo/good.patch" > "$RUNNER_TEMP/k11-demo/broken.patch"
+      - name: Collect a candidate patch, with API checks and a signed attestation
+        id: patch-collect
+        uses: ./collect
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          image: ${{ steps.image.outputs.id }}
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          candidate-patch: ${{ runner.temp }}/k11-demo/good.patch
+          evidence: ${{ runner.temp }}/k11-demo/patch-evidence
+          pytest-args: /suite/test_units.py
+          memory: 256m
+          timeout: '60'
+          api-checks: 'true'
+          attest: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      - uses: ./
+        id: patch-score
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          policy: demo/policy.json
+          evidence: ${{ steps.patch-collect.outputs.evidence }}
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          output: ${{ runner.temp }}/k11-demo/action-patch
+          verify-attestation: ${{ steps.patch-collect.outputs.attestation-url != '' }}
+      - name: Check the applied patch, manifest and attestation
+        env:
+          VERDICT: ${{ steps.patch-score.outputs.verdict }}
+          HEAD_OUT: ${{ steps.patch-score.outputs.head }}
+          COLLECTED_HEAD: ${{ steps.patch-collect.outputs.head }}
+          APPLIED: ${{ steps.patch-collect.outputs.patch-applied }}
+          ATTESTATION: ${{ steps.patch-collect.outputs.attestation-url }}
+          SCORECARD: ${{ steps.patch-score.outputs.scorecard-json }}
+        run: |
+          test "$VERDICT" = PASS && test "$APPLIED" = true && test -n "$COLLECTED_HEAD" && test "$HEAD_OUT" = "$COLLECTED_HEAD"
+          python3 -I -c '
+          import json, os, sys
+          report = json.load(open(sys.argv[1]))
+          prov = report["provenance"]
+          assert prov["verified"] and prov["files"] >= 6, prov
+          assert prov["attested"] == bool(os.environ["ATTESTATION"]), prov
+          assert report["candidate_patch"]["applied"], report["candidate_patch"]
+          assert any(n.startswith("API check: every import") for a in report["areas"] for n in a["notes"]), report["areas"][0]
+          print("attestation:", os.environ["ATTESTATION"] or "skipped on fork pull requests")
+          ' "$SCORECARD"
+      - name: Collect a patch that does not apply
+        id: broken-collect
+        uses: ./collect
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          image: ${{ steps.image.outputs.id }}
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          candidate-patch: ${{ runner.temp }}/k11-demo/broken.patch
+          evidence: ${{ runner.temp }}/k11-demo/broken-evidence
+          pytest-args: /suite/test_units.py
+          memory: 256m
+          timeout: '60'
+      - uses: ./
+        id: broken-score
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          policy: demo/policy.json
+          evidence: ${{ steps.broken-collect.outputs.evidence }}
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          output: ${{ runner.temp }}/k11-demo/patch-did-not-apply
+          report-only: 'true'
+      - name: Check the patch-did-not-apply verdict
+        env:
+          VERDICT: ${{ steps.broken-score.outputs.verdict }}
+          CATEGORY: ${{ steps.broken-score.outputs.category }}
+          APPLIED: ${{ steps.broken-collect.outputs.patch-applied }}
+        run: test "$VERDICT" = FAIL && test "$CATEGORY" = patch_did_not_apply && test "$APPLIED" = false
+      - name: Build the Go and Jest demos
+        id: multi
+        run: |
+          python3 -I demo/multi_lang.py --output "$RUNNER_TEMP/k11-multi"
+          python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1])); print("\n".join(f"{k}={v}" for k,v in p.items()))' "$RUNNER_TEMP/k11-multi/shas.json" >> "$GITHUB_OUTPUT"
+          docker build --quiet --iidfile "$RUNNER_TEMP/k11-multi/go-image.txt" demo/go
+          docker build --quiet --iidfile "$RUNNER_TEMP/k11-multi/jest-image.txt" demo/jest
+          printf 'go_image=%s\njest_image=%s\n' "$(cat "$RUNNER_TEMP/k11-multi/go-image.txt")" "$(cat "$RUNNER_TEMP/k11-multi/jest-image.txt")" >> "$GITHUB_OUTPUT"
+      - name: Collect Go evidence from a patch
+        id: go-collect
+        uses: ./collect
+        with:
+          repo: ${{ runner.temp }}/k11-multi/go/repo
+          image: ${{ steps.multi.outputs.go_image }}
+          base: ${{ steps.multi.outputs.go_base }}
+          reference: ${{ steps.multi.outputs.go_reference }}
+          candidate-patch: ${{ runner.temp }}/k11-multi/go/good.patch
+          evidence: ${{ runner.temp }}/k11-multi/go-evidence
+          runner: go
+          memory: 1g
+          timeout: '300'
+      - uses: ./
+        id: go-score
+        with:
+          repo: ${{ runner.temp }}/k11-multi/go/repo
+          policy: demo/go/policy.json
+          evidence: ${{ steps.go-collect.outputs.evidence }}
+          base: ${{ steps.multi.outputs.go_base }}
+          reference: ${{ steps.multi.outputs.go_reference }}
+          output: ${{ runner.temp }}/k11-multi/go-scorecard
+      - name: Collect Jest evidence
+        uses: ./collect
+        with:
+          repo: ${{ runner.temp }}/k11-multi/jest/repo
+          image: ${{ steps.multi.outputs.jest_image }}
+          base: ${{ steps.multi.outputs.jest_base }}
+          reference: ${{ steps.multi.outputs.jest_reference }}
+          head: ${{ steps.multi.outputs.jest_good }}
+          evidence: ${{ runner.temp }}/k11-multi/jest-evidence
+          runner: jest
+          memory: 1g
+          timeout: '300'
+      - uses: ./
+        id: jest-score
+        with:
+          repo: ${{ runner.temp }}/k11-multi/jest/repo
+          policy: demo/jest/policy.json
+          evidence: ${{ runner.temp }}/k11-multi/jest-evidence
+          base: ${{ steps.multi.outputs.jest_base }}
+          reference: ${{ steps.multi.outputs.jest_reference }}
+          head: ${{ steps.multi.outputs.jest_good }}
+          output: ${{ runner.temp }}/k11-multi/jest-scorecard
+      - name: Check the Go and Jest verdicts
+        env:
+          GO_VERDICT: ${{ steps.go-score.outputs.verdict }}
+          JEST_VERDICT: ${{ steps.jest-score.outputs.verdict }}
+        run: test "$GO_VERDICT" = PASS && test "$JEST_VERDICT" = PASS
       - name: Score the bundled dataset controls in Docker, with timing
         run: |
           docker build --quiet --tag k11-dataset:ci dataset
@@ -227,3 +370,4 @@ jobs:
             ${{ runner.temp }}/k11-demo/batch-report/*/scorecard.*
             ${{ runner.temp }}/k11-demo/action-sarif/results.sarif
             ${{ runner.temp }}/k11-dataset/
+            ${{ runner.temp }}/k11-multi/*-scorecard/scorecard.*
