@@ -1,0 +1,6 @@
+{
+  "id": "naive-utc-expiry",
+  "title": "Expiry check crashes on aware datetimes",
+  "difficulty": "medium",
+  "module": "tokens.py"
+}

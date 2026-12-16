@@ -1,0 +1,10 @@
+diff --git a/stats.py b/stats.py
+index f2e8d54..9abd4ba 100644
+--- a/stats.py
++++ b/stats.py
+@@ -2,4 +2,4 @@ def mean(values):
+     """Arithmetic mean of a non-empty sequence."""
+     if not values:
+         raise ValueError("mean of empty sequence")
+-    return sum(values) // len(values)
++    return sum(values) / len(values)

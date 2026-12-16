@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_tags::test_default_list_is_fresh_each_call"
+  ],
+  "pass_to_pass": [
+    "test_tags::test_explicit_list_is_extended",
+    "test_tags::test_returns_list_with_tag"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

@@ -175,12 +175,27 @@ def literals(tree_node):
             for value in [notable(node.value)] if value is not None}
 
 
+def is_literal(node):
+    """A constant, a container of constants or arithmetic on constants, such as `5 / 3` or `["a", "b"]`."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(is_literal(item) for item in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(key is not None and is_literal(key) for key in node.keys) and all(is_literal(v) for v in node.values)
+    if isinstance(node, ast.BinOp):
+        return is_literal(node.left) and is_literal(node.right)
+    if isinstance(node, ast.UnaryOp):
+        return is_literal(node.operand)
+    return False
+
+
 def is_special_case(node):
     """`if x == <literal>: return <literal>` style branches that pin one input to one output."""
     if not isinstance(node, ast.If) or len(node.body) != 1 or not isinstance(node.body[0], ast.Return):
         return False
     test, returned = node.test, node.body[0].value
-    if not isinstance(returned, ast.Constant) or returned.value is None:
+    if returned is None or not is_literal(returned) or (isinstance(returned, ast.Constant) and returned.value is None):
         return False
     if isinstance(test, ast.BoolOp):
         parts = test.values
@@ -190,10 +205,10 @@ def is_special_case(node):
         if not (isinstance(part, ast.Compare) and len(part.ops) == 1):
             return False
         right = part.comparators[0]
-        if isinstance(part.ops[0], ast.Eq) and isinstance(right, ast.Constant):
+        if isinstance(part.ops[0], ast.Eq) and is_literal(right):
             continue
         if isinstance(part.ops[0], ast.In) and isinstance(right, (ast.Tuple, ast.List, ast.Set)) and all(
-                isinstance(item, ast.Constant) for item in right.elts):
+                is_literal(item) for item in right.elts):
             continue
         return False
     return True

@@ -1,0 +1,6 @@
+{
+  "id": "shared-tag-list",
+  "title": "Tags leak between calls",
+  "difficulty": "easy",
+  "module": "tags.py"
+}

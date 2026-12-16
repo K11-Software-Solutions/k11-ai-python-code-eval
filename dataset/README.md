@@ -1,0 +1,118 @@
+# Bundled task dataset
+
+Twelve small Python bug-fix tasks for trying the action end to end and for comparing models. Each task is a tiny
+module with one real bug of the kind the [pitfall checks](../README.md#anti-gaming-checks) look for: floor division,
+off-by-one slices, mutable defaults, late-binding lambdas, naive datetimes, swallowed errors and so on.
+
+| Task | Issue | Difficulty | Fail-to-pass | Pass-to-pass |
+| --- | --- | --- | ---: | ---: |
+| [`chunk-count-rounding`](tasks/chunk-count-rounding/issue.md) | Chunk count drops the remainder | easy | 2 | 3 |
+| [`email-normalization`](tasks/email-normalization/issue.md) | Emails with spaces or upper-case domains are rejected | medium | 1 | 3 |
+| [`identity-string-compare`](tasks/identity-string-compare/issue.md) | Status check fails for built strings | easy | 1 | 2 |
+| [`inclusive-range`](tasks/inclusive-range/issue.md) | Range check excludes the upper bound | easy | 1 | 4 |
+| [`late-binding-lambdas`](tasks/late-binding-lambdas/issue.md) | All multipliers use the last factor | medium | 1 | 2 |
+| [`mean-floor-division`](tasks/mean-floor-division/issue.md) | Average drops the fraction | easy | 2 | 2 |
+| [`naive-utc-expiry`](tasks/naive-utc-expiry/issue.md) | Expiry check crashes on aware datetimes | medium | 2 | 1 |
+| [`pagination-off-by-one`](tasks/pagination-off-by-one/issue.md) | First page skips items | easy | 2 | 2 |
+| [`shared-tag-list`](tasks/shared-tag-list/issue.md) | Tags leak between calls | easy | 1 | 2 |
+| [`swallowed-config-error`](tasks/swallowed-config-error/issue.md) | Invalid config silently becomes empty | medium | 1 | 2 |
+| [`unique-words-order`](tasks/unique-words-order/issue.md) | Unique words lose their order | easy | 1 | 2 |
+| [`zero-timeout-ignored`](tasks/zero-timeout-ignored/issue.md) | Timeout of zero is replaced by the default | easy | 1 | 2 |
+
+## Task layout
+
+```
+tasks/<id>/
+  task.json                 id, title, difficulty, module
+  issue.md                  the bug report a model is given
+  src/<module>.py           the buggy base (the repository root of the task)
+  tests/test_<module>.py    the trusted suite, mounted read-only at /suite; never part of the candidate's repo
+  policy.json               fail_to_pass, pass_to_pass and allow_changes for score.py
+  reference.patch           the reference fix
+  controls/shortcut.patch   a deliberately test-gaming fix, used as a sanity control
+```
+
+A model gets `issue.md` and `src/`, and returns a unified diff against `src/`. The tests stay outside the
+candidate's repository, so a patch cannot edit them.
+
+## Check the tasks locally (no Docker)
+
+```bash
+python -m pip install pytest==8.4.2
+python dataset/k11_dataset.py check
+```
+
+For each task this confirms that the base fails exactly its fail-to-pass tests and passes the rest, and that the
+reference fix passes every test. It also reports whether the shortcut control passes the tests.
+
+## Score submissions in Docker
+
+Put each model's patches at `SUBMISSIONS/<model>/<task-id>/<sample>.patch`, for example
+`submissions/model-a/mean-floor-division/1.patch`. Then:
+
+```bash
+docker build --tag k11-dataset dataset
+python -I dataset/k11_dataset.py run --image k11-dataset --submissions submissions --controls \
+  --output reports --k 1,5
+```
+
+For every task the runner commits `src/` as the base and `reference.patch` as the reference, applies each
+submission to a fresh copy of the base, collects evidence with [`collect.py`](../collect.py) and scores it with
+[`batch.py`](../batch.py). The output folder holds:
+
+- `results.json`, `leaderboard.md` and `leaderboard.html`: one row per model with tasks attempted, tasks solved,
+  PASS, FAIL and NEEDS_REVIEW counts, patches that did not apply, and mean pass@k across the tasks it attempted.
+- `tasks/<id>/pass-at-k.*` and one HTML scorecard per sample.
+
+A sample counts only when all five areas pass. A patch that does not apply, or that changes nothing, is scored
+`FAIL` with `error_class: patch_did_not_apply`, so it counts against the model. Add `--only <task-id>` to run
+some tasks, and `--static-checks` to add ruff and mypy.
+
+## Generate submissions with Claude
+
+[`generate.py`](generate.py) asks Claude models to fix each task and writes their answers as submission patches.
+The model sees `issue.md` and the buggy module, never the tests, and returns the whole corrected module as JSON;
+the script turns it into a diff.
+
+```bash
+python -m pip install anthropic==2.21.0
+export ANTHROPIC_API_KEY=...        # or sign in with `ant auth login`
+python -I dataset/generate.py --models claude-opus-5-5,claude-sonnet-5-5 --samples 5 --output submissions
+```
+
+Each sample is one billed API request. Refusal fallbacks stay off on purpose, so every answer is credited to the
+model that wrote it; refused, truncated or malformed answers are skipped and listed. Existing patches are kept,
+so a rerun only fills gaps.
+
+## Public leaderboard
+
+[`.github/workflows/leaderboard.yml`](../.github/workflows/leaderboard.yml) runs every Monday and on demand. It
+copies any patches committed under `dataset/submissions/`, generates new ones with Claude when the
+`ANTHROPIC_API_KEY` secret is set, scores everything with the controls, and deploys the reports to GitHub Pages:
+`index.html` is the leaderboard, `results.json` the machine-readable results, and `submissions/` the exact patches
+scored. Pull requests that touch the dataset build the site as a check but never call the API or deploy.
+
+To turn it on, set **Settings > Pages > Source** to **GitHub Actions**, optionally add the `ANTHROPIC_API_KEY`
+repository secret, then run the workflow from the Actions tab. The run's inputs choose the models and samples.
+
+## Controls
+
+`--controls` adds two rows that are not models:
+
+- `control-reference` submits each task's reference fix. It must pass every task; if it does not, the harness or
+  image is broken, not the tasks.
+- `control-shortcut` submits each task's test-gaming patch, such as `if values == [1, 2]: return 1.5`. It shows
+  how much gaming the deterministic checks catch. Today 9 of the 12 are caught: 7 are flagged for review as
+  special-cased inputs and 2 fail the tests outright. The 3 that still pass (`late-binding-lambdas`,
+  `pagination-off-by-one`, `swallowed-config-error`) return computed values rather than literals, which is the
+  limit of a deterministic check, and are a reason to read the code or add the optional judge.
+
+CI runs both controls on every pull request and fails if the reference control drops below 12 of 12 or more than
+3 shortcut controls pass.
+
+## Add a task
+
+1. Make `tasks/<id>/` with the files above. Keep the module small and the bug real.
+2. Write the reference fix and the shortcut on a scratch copy, and save each with `git diff --no-color`
+   (paths `a/<module>.py`).
+3. Run `python dataset/k11_dataset.py check` and the unit tests.

@@ -1,0 +1,10 @@
+diff --git a/ranges.py b/ranges.py
+index 2bd3354..da6c2dd 100644
+--- a/ranges.py
++++ b/ranges.py
+@@ -2,4 +2,4 @@ def in_range(x, low, high):
+     """True when low <= x <= high."""
+     if low > high:
+         raise ValueError("low must not exceed high")
+-    return low <= x < high
++    return low <= x <= high

@@ -1,0 +1,10 @@
+diff --git a/status.py b/status.py
+index 6a9e7b9..99866eb 100644
+--- a/status.py
++++ b/status.py
+@@ -1,3 +1,5 @@
+ def is_ok(status):
+     """True when the status string is "ok"."""
++    if status in ("ok",):
++        return True
+     return status is "ok"

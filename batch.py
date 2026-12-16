@@ -95,6 +95,11 @@ def evaluate_batch(repo, policy, evidence, base, reference, candidates, output, 
                          resolved=statuses.get("testing") == "PASS", failed_tests=report["failed_tests"],
                          scorecard=f"{item['id']}/scorecard.md")
             results.append(entry)
+    return summarize(results, ks, {"base": base, "reference": reference})
+
+
+def summarize(results, ks, commits):
+    """Group scored candidate entries by model and compute pass@k; entries may also come from outside score.py."""
     models = []
     for model in sorted({entry["model"] for entry in results}):
         group = [entry for entry in results if entry["model"] == model]
@@ -104,12 +109,13 @@ def evaluate_batch(repo, policy, evidence, base, reference, candidates, output, 
             "fail": sum(entry["verdict"] == "FAIL" for entry in group),
             "needs_review": sum(entry["verdict"] == "NEEDS_REVIEW" for entry in group),
             "error": sum(entry["verdict"] == "ERROR" for entry in group),
+            "not_applied": sum(entry.get("error_class") == "patch_did_not_apply" for entry in group),
             "resolved": sum(entry["resolved"] for entry in group),
             "pass_at_k": {str(k): pass_at_k(n, correct, k) for k in ks},
         })
     models.sort(key=lambda row: (-(row["pass_at_k"].get(str(ks[0])) or 0), row["model"]))
     unqualified = all(entry["verdict"] in ("NEEDS_REVIEW", "ERROR") for entry in results)
-    return {"schema_version": 1, "commits": {"base": base, "reference": reference}, "k": list(ks),
+    return {"schema_version": 1, "commits": commits, "k": list(ks),
             "benchmark_note": "Every candidate is NEEDS_REVIEW or ERROR; check the base/reference evidence and harness first."
             if unqualified else "", "models": models, "candidates": results}
 

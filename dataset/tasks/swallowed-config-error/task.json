@@ -1,0 +1,6 @@
+{
+  "id": "swallowed-config-error",
+  "title": "Invalid config silently becomes empty",
+  "difficulty": "medium",
+  "module": "config.py"
+}
