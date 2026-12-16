@@ -78,7 +78,7 @@ def apply_patch(directory, patch):
 
 # ---------------------------------------------------------------- check (local pytest, no Docker)
 
-def local_outcomes(task, patch=None):
+def local_outcomes(task, patch=None, seed="random"):
     with TemporaryDirectory(prefix="k11-check-") as temp:
         case, suite = Path(temp) / "case", Path(temp) / "suite"
         shutil.copytree(task["dir"] / "src", case)
@@ -89,7 +89,7 @@ def local_outcomes(task, patch=None):
                 return None, error
         report = Path(temp) / "junit.xml"
         env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(case), "PYTHONDONTWRITEBYTECODE": "1",
-               "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+               "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONHASHSEED": seed}
         subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}", str(suite)],
                        cwd=suite, env=env, capture_output=True, timeout=120)
         return score.parse_junit(report), None
@@ -99,7 +99,12 @@ def check(tasks):
     problems, rows = [], []
     for task in tasks:
         tid, target, kept = task["id"], task["fail_to_pass"], task["pass_to_pass"]
-        base, _ = local_outcomes(task)
+        base, _ = local_outcomes(task, seed="1")
+        for seed in ("2", "3"):  # set and dict-of-str ordering changes with the hash seed
+            again, _ = local_outcomes(task, seed=seed)
+            if again != base:
+                problems.append(f"{tid}: base outcomes change with PYTHONHASHSEED, so the task is flaky")
+                break
         reference, error = local_outcomes(task, task["dir"] / "reference.patch")
         if set(base) != target | kept:
             problems.append(f"{tid}: tests found {sorted(base)} do not match the policy's tests")
