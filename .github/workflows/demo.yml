@@ -197,7 +197,7 @@ jobs:
           ref, cut = rows["control-reference"], rows["control-shortcut"]
           assert (ref["pass"], ref["mean_pass_at_k"]["1"]) == (tasks, 1.0), ref
           assert cut["pass"] <= 3, ("too many test-gaming controls passed", cut)
-          print(f"reference {ref['pass']}/{tasks}, shortcut controls passing {cut['pass']}/{tasks}")
+          print("reference", ref["pass"], "of", tasks, "- shortcut controls passing", cut["pass"], "of", tasks)
           ' "$RUNNER_TEMP/k11-dataset/results.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
