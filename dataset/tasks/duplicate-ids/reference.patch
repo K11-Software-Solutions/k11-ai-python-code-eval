@@ -1,0 +1,17 @@
+diff --git a/dupes.py b/dupes.py
+index 2bba015..bac67ec 100644
+--- a/dupes.py
++++ b/dupes.py
+@@ -1,9 +1,11 @@
+ def duplicates(items):
+     """IDs that appear more than once, each reported once, in order of their second occurrence."""
+     seen = set()
++    reported = set()
+     result = []
+     for item in items:
+-        if item in seen:
++        if item in seen and item not in reported:
+             result.append(item)
++            reported.add(item)
+         seen.add(item)
+     return result

@@ -1,8 +1,8 @@
 """Add an optional, advisory LLM review to an existing scorecard.
 
 A Claude model reads the issue (if given), the reference fix and the candidate diff, and scores the candidate 1-5 on
-three questions a reviewer asks after the tests pass: does it fix the root cause rather than the symptom, is it
-readable, and is its scope focused. The review is written to judge.json and shown in its own section of
+four questions a reviewer asks after the tests pass: does it fix the root cause rather than the symptom, is it
+readable, is its scope focused, and does it use a suitable algorithm. It also suggests faster alternatives. The review is written to judge.json and shown in its own section of
 scorecard.json/md/html. It never changes the verdict, an area or any test result.
 
 This sends source code to the Anthropic API, so it is opt-in. Credentials come from the environment
@@ -24,6 +24,9 @@ CRITERIA = {
                   "examples only? Compare with the reference fix; a different approach can still be correct.",
     "readability": "Is the change clear and idiomatic Python that a maintainer would accept without rewriting?",
     "scope": "Does the change stay focused on the issue, without unrelated edits, debugging leftovers or churn?",
+    "efficiency": "Are the algorithm and data structures appropriate for the input sizes this code will see? Flag "
+                  "misuse such as list membership tests or nested scans where a set or dict fits, repeated sorting, "
+                  "or quadratic work where the reference is linear. Score 5 when no better approach is reasonable.",
 }
 SYSTEM = ("You review AI-generated Python patches for a benchmark. The tests and a deterministic scorer have already "
           "decided the verdict; your review is advisory and shown next to it. Score each criterion from 1 (poor) to 5 "
@@ -45,8 +48,17 @@ SCHEMA = {
         "summary": {"type": "string", "description": "One sentence overall assessment."},
         "concerns": {"type": "array", "items": {"type": "string"},
                      "description": "Specific problems a reviewer should check; empty if none."},
+        "faster_alternatives": {
+            "type": "array",
+            "description": "Concrete algorithm or data-structure changes that would make the candidate faster without "
+                           "changing behavior; empty if the approach is already appropriate.",
+            "items": {"type": "object",
+                      "properties": {"issue": {"type": "string", "description": "The slow pattern and its complexity."},
+                                     "suggestion": {"type": "string", "description": "The faster approach and its complexity."}},
+                      "required": ["issue", "suggestion"], "additionalProperties": False},
+        },
     },
-    "required": ["scores", "summary", "concerns"],
+    "required": ["scores", "summary", "concerns", "faster_alternatives"],
     "additionalProperties": False,
 }
 MODEL_NAME = re.compile(r"claude-[a-z0-9-]{1,56}")
@@ -66,11 +78,27 @@ def diff(repo, start, end):
     return score.git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", start, end, "--")
 
 
-def build_prompt(issue, reference_diff, candidate_diff):
+def measurements(report):
+    """Facts the scorer measured that bear on efficiency: timed tests and static performance hints."""
+    lines = []
+    perf = report.get("performance") or {}
+    for item in perf.get("tests", []):
+        lines.append(f"- Timed test {item['test']}: reference {item['reference_s']:.4f}s, candidate "
+                     f"{item['candidate_s']:.4f}s ({item['slowdown']}x).")
+    for item in report.get("annotations", []):
+        if item.get("rule") == "python-performance":
+            lines.append(f"- Static hint at {item.get('path')}:{item.get('line')}: {item.get('message')}")
+    return "\n".join(lines[:20])
+
+
+def build_prompt(issue, reference_diff, candidate_diff, measured=""):
     criteria = "\n".join(f"- {key}: {text}" for key, text in CRITERIA.items())
     issue_block = f"<issue>\n{issue}\n</issue>\n\n" if issue else "No issue text was provided.\n\n"
+    measured_block = (f"Measured by the trusted harness (not part of the repository):\n{measured}\n\n" if measured else "")
     return (f"{issue_block}<reference_diff>\n{reference_diff}\n</reference_diff>\n\n"
-            f"<candidate_diff>\n{candidate_diff}\n</candidate_diff>\n\nScore the candidate on:\n{criteria}")
+            f"<candidate_diff>\n{candidate_diff}\n</candidate_diff>\n\n{measured_block}"
+            f"Score the candidate on:\n{criteria}\n\nUnder faster_alternatives, list concrete changes that would "
+            "make the candidate faster without changing its behavior, with the complexity before and after.")
 
 
 def validate(data):
@@ -85,7 +113,13 @@ def validate(data):
     score.require(isinstance(data.get("summary"), str), "judge answer has no summary")
     concerns = data.get("concerns")
     score.require(isinstance(concerns, list) and all(isinstance(c, str) for c in concerns), "judge concerns invalid")
-    return {"scores": scores, "summary": data["summary"].strip()[:1000], "concerns": [c.strip()[:500] for c in concerns[:10]]}
+    alternatives = data.get("faster_alternatives")
+    score.require(isinstance(alternatives, list) and all(
+        isinstance(item, dict) and isinstance(item.get("issue"), str) and isinstance(item.get("suggestion"), str)
+        for item in alternatives), "judge faster_alternatives invalid")
+    return {"scores": scores, "summary": data["summary"].strip()[:1000], "concerns": [c.strip()[:500] for c in concerns[:10]],
+            "faster_alternatives": [{"issue": item["issue"].strip()[:500], "suggestion": item["suggestion"].strip()[:500]}
+                                    for item in alternatives[:5]]}
 
 
 def review(client, model, effort, prompt):
@@ -136,7 +170,7 @@ def run(client, repo, output, model, effort, issue=None, max_chars=150_000):
     elif not candidate_diff.strip():
         judged["skipped"] = "the candidate has no changes to review"
     else:
-        judged.update(review(client, model, effort, build_prompt(issue, reference_diff, candidate_diff)))
+        judged.update(review(client, model, effort, build_prompt(issue, reference_diff, candidate_diff, measurements(report))))
     attach(output, judged)
     return judged
 

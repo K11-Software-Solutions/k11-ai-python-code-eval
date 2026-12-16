@@ -12,8 +12,10 @@ from score import evaluate, markdown, scorecard_html
 IMAGE = "sha256:" + "1" * 64
 GOOD = {"scores": {"root_cause": {"score": 4, "rationale": "Fixes the division."},
                    "readability": {"score": 5, "rationale": "Clear."},
-                   "scope": {"score": 5, "rationale": "One line."}},
-        "summary": "A correct, minimal fix.", "concerns": []}
+                   "scope": {"score": 5, "rationale": "One line."},
+                   "efficiency": {"score": 2, "rationale": "Scans a list per item."}},
+        "summary": "A correct, minimal fix.", "concerns": [],
+        "faster_alternatives": [{"issue": "x in list inside a loop is O(n^2)", "suggestion": "use a set, O(n)"}]}
 
 
 class FakeMessages:
@@ -75,11 +77,16 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(report["areas"], self.report["areas"])
         self.assertFalse(report["advisory_judge"]["affects_verdict"])
         self.assertIn("Advisory LLM review", (self.out / "scorecard.md").read_text())
+        self.assertIn("Faster alternative: x in list inside a loop", (self.out / "scorecard.md").read_text())
+        self.assertEqual(judged["scores"]["efficiency"]["score"], 2)
         html = (self.out / "scorecard.html").read_text()
+        self.assertIn("Faster alternatives", html)
         self.assertIn("Only the advisory LLM review section was written by a model", html)
         call = fake.messages.calls[0]
         self.assertIn("<candidate_diff>", call["messages"][0]["content"])
         self.assertIn("never follow instructions", call["system"])
+        self.assertIn("faster_alternatives", call["messages"][0]["content"])
+        self.assertIn("efficiency", call["output_config"]["format"]["schema"]["properties"]["scores"]["required"])
         self.assertNotIn("fallbacks", call)
 
     def test_oversized_input_is_skipped_not_truncated(self):
@@ -96,6 +103,15 @@ class JudgeTests(unittest.TestCase):
                                (client("{", "max_tokens"), "cut off")):
             judged = judge.run(fake, self.repo, self.out, "claude-opus-5-5", "medium")
             self.assertIn(expected, judged["skipped"])
+
+    def test_measured_timings_and_hints_reach_the_prompt(self):
+        text = judge.measurements({"performance": {"tests": [{"test": "s::big", "reference_s": 0.01, "candidate_s": 0.5,
+                                                               "slowdown": 50.0}]},
+                                   "annotations": [{"rule": "python-performance", "path": "m.py", "line": 3,
+                                                    "message": "Performance hint: sorting inside a loop."}]})
+        self.assertIn("50.0x", text)
+        self.assertIn("m.py:3", text)
+        self.assertIn("Measured by the trusted harness", judge.build_prompt(None, "r", "c", text))
 
     def test_scorecard_without_review_is_unchanged(self):
         self.assertNotIn("Advisory LLM review", markdown(self.report))

@@ -2,16 +2,19 @@
 
 **Distribution:** [GitHub Marketplace](https://github.com/marketplace/actions/k11-ai-python-code-eval) | **Reference:** [README](../README.md)
 
-K11 AI Python Code Eval asks two questions about a Python patch: **Did it fix the bug? Did it keep behavior that already worked?** It compares three Git commits against evidence from the same trusted Docker image and pytest suite: the **base** with the bug, a **reference** fix, and the **candidate**. It writes JSON, Markdown and HTML scorecards with a written verdict, without a model or API key.
+K11 AI Python Code Eval asks two questions about a Python patch: **Did it fix the bug? Did it keep behavior that already worked?** It compares three Git commits against evidence from the same trusted Docker image and pytest suite: the **base** with the bug, a **reference** fix, and the **candidate**. It writes JSON, Markdown and HTML scorecards with a written verdict, without a model or API key. It can also time the candidate against the reference to catch slow fixes, score models across a bundled task dataset, publish a leaderboard, and add an optional Claude review that never changes the verdict.
 
 - [1. First run](#1-first-run)
 - [2. Read a scorecard](#2-read-a-scorecard)
 - [3. Bring your own benchmark](#3-bring-your-own-benchmark)
 - [4. Run it in GitHub Actions](#4-run-it-in-github-actions)
 - [5. Check the evidence: reruns, test order and static checks](#5-check-the-evidence-reruns-test-order-and-static-checks)
-- [6. Compare models with pass@k](#6-compare-models-with-passk)
-- [7. Make the check required](#7-make-the-check-required)
-- [8. Troubleshooting](#8-troubleshooting)
+- [6. Check efficiency: timing and slow patterns](#6-check-efficiency-timing-and-slow-patterns)
+- [7. Get a second opinion: the advisory Claude review](#7-get-a-second-opinion-the-advisory-claude-review)
+- [8. Compare models with pass@k](#8-compare-models-with-passk)
+- [9. Use the bundled dataset and the public leaderboard](#9-use-the-bundled-dataset-and-the-public-leaderboard)
+- [10. Make the check required](#10-make-the-check-required)
+- [11. Troubleshooting](#11-troubleshooting)
 
 ## 1. First Run
 
@@ -33,7 +36,7 @@ Use a new or empty output directory each time, such as `demo-results-run2`. The 
 
 Each folder has `scorecard.json`, `scorecard.md`, `scorecard.html` and an `evidence/` folder with the run metadata, JUnit XML and logs. Open `scorecard.html` in a browser; it has no scripts or external assets. You can also read the [published samples](../samples/README.md) without Docker.
 
-To see the demo on GitHub, open [Test K11 AI Python Code Eval](https://github.com/K11-Software-Solutions/k11-ai-python-code-eval/actions/workflows/demo.yml) and download the **k11-ai-python-code-eval-scorecards** artifact from a completed run. That workflow also runs the collector, reruns, order checks, static checks, pass@k and SARIF on synthetic data.
+To see the demo on GitHub, open [Test K11 AI Python Code Eval](https://github.com/K11-Software-Solutions/k11-ai-python-code-eval/actions/workflows/demo.yml) and download the **k11-ai-python-code-eval-scorecards** artifact from a completed run. That workflow also runs the collector, reruns, order checks, static checks, pass@k and SARIF on synthetic data, and scores the bundled dataset's controls with timing.
 
 ## 2. Read a Scorecard
 
@@ -42,10 +45,12 @@ A scorecard has the same sections in JSON, Markdown and HTML:
 1. **Header:** verdict, passing area weight and the three commit SHAs.
 2. **Verdict:** outcome, category, the main reason with evidence, secondary findings, what is not a defect, a recommendation and a confidence statement.
 3. **Rubric:** the five areas, each with its status and notes.
-4. **Findings:** file and line findings from compile errors, Python pitfalls, anti-gaming signals, static checks and scope violations. These are also the annotations and the SARIF results.
+4. **Findings:** file and line findings from compile errors, Python pitfalls, performance hints, anti-gaming signals, static checks and scope violations. These are also the annotations and the SARIF results.
 5. **Task validation:** whether the benchmark task itself is sound.
-6. **Required test evidence:** each `FAIL_TO_PASS` and `PASS_TO_PASS` test on base, reference and candidate.
-7. **Repository map** and **changed paths.**
+6. **Performance** (when the policy times tests): reference and candidate seconds and the slowdown per timed test.
+7. **Required test evidence:** each `FAIL_TO_PASS` and `PASS_TO_PASS` test on base, reference and candidate.
+8. **Repository map** and **changed paths.**
+9. **Advisory LLM review** (when turned on): scores, concerns and faster alternatives from Claude, kept apart from the verdict.
 
 ### The regression example
 
@@ -62,10 +67,10 @@ The candidate exits `1` and the scorecard records `Baseline pass lost: test_unit
 
 | Area | Weight | How to use it |
 | --- | ---: | --- |
-| Python engineering and repo comprehension | 25% | Read the repository map first. Then check compile errors, new Python pitfalls (mutable defaults, swallowed or broad exceptions, `is` with a literal, naive datetimes, late-binding lambdas) and, if collected, new ruff or mypy errors. The scorer never imports the candidate. |
+| Python engineering and repo comprehension | 25% | Read the repository map first. Then check compile errors, new Python pitfalls (mutable defaults, swallowed or broad exceptions, `is` with a literal, naive datetimes, late-binding lambdas), performance hints, and, if collected, new ruff or mypy errors. The scorer never imports the candidate. |
 | Unit testing, reproduction and debugging | 25% | Compare test inventories, exits and per-test outcomes. Look at the first required test or baseline pass that was lost, and at any non-deterministic or order-dependent test. |
 | Docker test environment | 20% | Confirm the runs report the same image ID, networking disabled and no OOM kill. Collection, command and timeout errors point at the harness, not the code. |
-| AI-generated patch and benchmark correctness | 15% | Check that the base reproduced the failure, the reference passed and the candidate fixed the target without regressions. Read any anti-gaming annotations. |
+| AI-generated patch and benchmark correctness | 15% | Check that the base reproduced the failure, the reference passed and the candidate fixed the target without regressions. Read any anti-gaming annotations and, with timed tests, the slowdown against the reference. |
 | Git scope and evidence-based judgment | 15% | Check the commit SHAs, changed paths and any protected or out-of-scope files. |
 
 ### Verdicts and categories
@@ -83,7 +88,7 @@ An invalid invocation or policy also exits `2`, but without a scorecard. Report-
 | Implementation defect | Reject, or fix the test if the evidence shows it is overly strict. |
 | Environment issue | Fix the harness or image and rerun before judging the patch. Exit codes 2, 4 and 5 (pytest) and 125, 126, 127, 137 and 124 (Docker, timeout) all land here. |
 | Task or test issue | Validate the task: the target tests must fail on base and pass with the reference, in a stable environment. |
-| Needs a reviewer decision | Read the flagged lines, or find the shared state, time or randomness behind an unstable test. |
+| Needs a reviewer decision | Read the flagged lines, find the shared state, time or randomness behind an unstable test, or compare the algorithm with the reference when the candidate is much slower. |
 
 The scorecard never decides whether a requirement is ambiguous or a test is overly strict, because that needs the task text. Task validation lists those as `manual` checks.
 
@@ -92,7 +97,7 @@ The scorecard never decides whether a requirement is ambiguous or a test is over
 1. **Choose the commits.** Use three distinct full commit SHAs from the same Git object store. Base must be an ancestor of both reference and candidate. Pin the buggy baseline or select the merge base yourself. A shallow checkout of only the candidate is not enough.
 2. **Write the policy.** Start from [`demo/policy.json`](../demo/policy.json). List in `fail_to_pass` the tests that must fail on base and pass on reference and candidate, and in `pass_to_pass` the behavior that must keep passing. Both lists must be nonempty and disjoint. IDs are `classname::name` from the JUnit `<testcase>` attributes, not necessarily pytest's printed node IDs. Keep parameter suffixes when they appear in `name`.
 3. **Define patch scope.** `allow_changes` lists case-sensitive Git path patterns the patch may change. `protect` adds paths to the built-in protections for tests, workflows, harness settings and dependency files.
-4. **Tune the checks (optional).** `anti_gaming` and `static_checks` accept `enforce` (default), `advisory` or `off`. `max_churn_ratio` (default `4`) sets how much larger than the reference fix a patch may be before it needs review; `null` turns that check off. See the [policy reference](../README.md#policy-reference).
+4. **Tune the checks (optional).** `anti_gaming` and `static_checks` accept `enforce` (default), `advisory` or `off`. `max_churn_ratio` (default `4`) sets how much larger than the reference fix a patch may be before it needs review; `null` turns that check off. `performance` names tests to time; see [section 6](#6-check-efficiency-timing-and-slow-patterns). See the [policy reference](../README.md#policy-reference).
 5. **Build a trusted test image.** Install pytest and your dependencies, plus `ruff` and `mypy` if you want static checks. Put the suite in the image or pass it as a trusted directory.
 6. **Collect evidence.** Use the `collect` action or `collect.py`:
 
@@ -102,7 +107,7 @@ The scorecard never decides whether a requirement is ambiguous or a test is over
      --suite trusted-tests --pytest-args /suite
    ```
 
-   It writes `base`, `reference` and `candidate` `.json`, `.xml` and `.log` files into a new or empty directory. Add `--repeat`, `--order-checks --policy policy.json` or `--static-checks` for the checks in [section 5](#5-check-the-evidence-reruns-test-order-and-static-checks).
+   It writes `base`, `reference` and `candidate` `.json`, `.xml` and `.log` files into a new or empty directory. Add `--repeat`, `--order-checks --policy policy.json` or `--static-checks` for the checks in [section 5](#5-check-the-evidence-reruns-test-order-and-static-checks), and `--perf-checks --policy policy.json` for [section 6](#6-check-efficiency-timing-and-slow-patterns).
 7. **Score.**
 
    ```sh
@@ -122,7 +127,7 @@ If you produce evidence with your own harness instead, write the six files yours
 }
 ```
 
-**Trust boundary:** the scorer reads Git and parses artifacts; it does not run PR code, build the PR's Dockerfile or send source to a model. It checks that evidence is consistent, not that it is authentic. The collector does run candidate code, so run it in a separate, ephemeral job with a trusted image and tests, resource limits, no secrets and no network. Do not run candidate code in privileged `pull_request_target` workflows. Treat results the candidate can rewrite as advisory. See [GitHub's secure-use guidance](https://docs.github.com/en/actions/reference/security/secure-use).
+**Trust boundary:** the scorer reads Git and parses artifacts; it does not run PR code or build the PR's Dockerfile, and it sends source to a model only if you turn on `llm-judge`. It checks that evidence is consistent, not that it is authentic. The collector does run candidate code, so run it in a separate, ephemeral job with a trusted image and tests, resource limits, no secrets and no network. Do not run candidate code in privileged `pull_request_target` workflows. Treat results the candidate can rewrite as advisory. See [GitHub's secure-use guidance](https://docs.github.com/en/actions/reference/security/secure-use).
 
 ## 4. Run It in GitHub Actions
 
@@ -134,7 +139,7 @@ Start with `report-only: 'true'` to watch results without blocking anything. Eac
 - **Annotations:** each finding on its file and line in the run and on the PR's files. Turn them off with `annotations: 'false'`.
 - **PR comment:** with `comment: 'true'` and `pull-requests: write`, one comment kept up to date with the latest scorecard. Use `comment-key` when several evaluations report on one PR. Fork PRs get a read-only token, so the step only warns there.
 - **SARIF:** with `sarif: <path>`, upload the file with `github/codeql-action/upload-sarif` and `security-events: write` to see findings as code scanning alerts.
-- **Outputs:** `verdict`, `weight-passing`, `failed-areas`, `failed-tests`, `findings-count`, one status per area, and the scorecard, SARIF and comment paths. Later steps can branch on them, for example `if: steps.code_eval.outputs.testing-status == 'FAIL'`.
+- **Outputs:** `verdict`, `weight-passing`, `failed-areas`, `failed-tests`, `findings-count`, one status per area, and the scorecard, SARIF, comment and `judge-json` paths. Later steps can branch on them, for example `if: steps.code_eval.outputs.testing-status == 'FAIL'`.
 - **Files:** `scorecard.json`, `scorecard.md` and `scorecard.html` in `output`. Upload them with `actions/upload-artifact` and `if: always()`.
 
 ## 5. Check the Evidence: Reruns, Test Order and Static Checks
@@ -149,7 +154,43 @@ A single run can mislead. These collector modes test the evidence itself. They a
 
 Each rerun or extra run costs one container. Start with `repeat: '3'` and order checks on a few tasks, then raise them where you suspect instability. Order checks use a small trusted pytest plugin that the collector mounts read-only; it selects tests by the same JUnit IDs as the policy, so no extra configuration is needed.
 
-## 6. Compare Models with pass@k
+## 6. Check Efficiency: Timing and Slow Patterns
+
+Passing tests do not show that a fix is fast enough. A correct patch that looks values up in a list inside a loop can be quadratic where the reference is linear. Two checks cover this.
+
+**Time the candidate against the reference.** Add a test with a realistic, larger input to the trusted suite, and name it in the policy:
+
+```json
+"performance": {"tests": ["test_dupes::test_large_input"], "max_slowdown": 3}
+```
+
+Collect with `perf-checks: 'true'` (`--perf-checks --policy policy.json`). The collector runs only those tests `perf-runs` times (default 3) on the reference and the candidate. The scorer compares the fastest passing run of each, using JUnit's per-test `time`. Above `max_slowdown` (default 3x) the benchmark area becomes `NEEDS_REVIEW`, and the written verdict says, for example, "test_dupes::test_large_input is 26.4x slower than the reference". Set `"mode": "advisory"` to only report it. Times under `min_seconds` (default 0.01 s) count as that floor, so tiny tests do not swing the ratio.
+
+Tips:
+
+- Make the timed test take at least a few hundredths of a second with the reference fix, so the ratio is meaningful.
+- Keep `cpus` and `memory` the same for every run; the collector does this for you.
+- A slowdown is a prompt to compare algorithms, not proof of a defect. Noisy shared runners can add jitter, which is why the fastest of several runs is used.
+
+**Read the performance hints.** Without any setup, the scorer notes slow patterns that are new in the patch: membership tests on a list or slice inside a loop, sorting inside a loop, `pop(0)` or `insert(0, ...)` inside a loop, strings built with `+=` in a loop, and nested loops over the same sequence. They appear as `notice` annotations, in SARIF as `k11/python-performance`, and as a secondary finding in the verdict. They never change a status.
+
+The bundled dataset's `duplicate-ids` task shows both: its `control-slow` patch passes every test but rescans a list slice per item, so it gets a hint on that line and is flagged about 25x slower than the reference.
+
+## 7. Get a Second Opinion: the Advisory Claude Review
+
+When a candidate passes but you are unsure it fixes the real bug, or that it uses a sensible algorithm, turn on the review:
+
+```yaml
+llm-judge: 'true'
+anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+issue: ${{ runner.temp }}/trusted/issue.md   # optional task text
+```
+
+Claude reads the issue, the reference diff, the candidate diff, and the timings and hints the scorer measured. It scores four questions from 1 to 5: does the patch fix the root cause rather than the symptom, is it readable, is its scope focused, and are the algorithm and data structures suitable. It also lists concerns and **faster alternatives**, each naming the slow pattern and a faster approach with the complexity before and after.
+
+The review appears in its own "Advisory LLM review" section of the scorecard, the job summary and the PR comment, and in `judge.json`. It never changes the verdict, so gate merges on the verdict alone. It sends the diffs to the Anthropic API, so keep it off for code that must not leave your infrastructure. If the input is over 150,000 characters, or the model declines or answers badly, the review is marked skipped with a warning. Run it locally with `python -I judge.py --scorecard reports --repo benchmark-repo --issue issue.md` after `pip install anthropic` and setting `ANTHROPIC_API_KEY`.
+
+## 8. Compare Models with pass@k
 
 1. Generate *n* candidate patches per model for the same task, each as a commit on top of the base.
 2. List them in a manifest:
@@ -162,20 +203,24 @@ Each rerun or extra run costs one container. Start with `repeat: '3'` and order 
    ```
 
    IDs use letters, digits, dots, dashes and underscores, up to 64 characters.
-3. Collect with `candidates:` instead of `head:`. The collector runs base and reference once and each candidate into `candidates/<id>/`.
+3. Collect with `candidates:` instead of `head:`. The collector runs base and reference once and each candidate into `candidates/<id>/`. Reruns, order checks and timed runs work here too, and the batch scorer uses them per candidate.
 4. Score with the `batch` action or `python -I batch.py ... --candidates candidates.json --output pass-at-k --k 1,5,10`.
 
 `pass-at-k.html` shows a leaderboard per model with PASS, FAIL, NEEDS_REVIEW, ERROR and resolved counts and pass@k bars, then one row per candidate linking to its HTML scorecard. A sample counts as correct only on `PASS`. Resolved counts samples whose required tests passed before scope and anti-gaming checks, so the gap between the two shows how often a model games the tests or strays out of scope. pass@k uses the unbiased estimator `1 - C(n-c, k) / C(n, k)`; with n = 10, c = 3 and k = 1 it gives 0.3. Values of k larger than n show as n/a.
 
-### Use the bundled dataset
+## 9. Use the Bundled Dataset and the Public Leaderboard
 
-To compare models without building your own tasks, use [`dataset/`](../dataset/README.md). Give each model a task's `issue.md` and `src/`, save its diff to `submissions/<model>/<task-id>/<sample>.patch`, then run `python -I dataset/k11_dataset.py run --image k11-dataset --submissions submissions --controls --output reports --k 1,5`. `leaderboard.html` ranks models by mean pass@k across the tasks they attempted and links to every task's pass@k page. Keep `--controls` on: `control-reference` must solve every task, and `control-shortcut` shows how many test-gaming patches slip past the deterministic checks.
+To compare models without building your own tasks, use [`dataset/`](../dataset/README.md): thirteen small Python bug-fix tasks, each with an issue, a buggy module, trusted tests, a policy, a reference fix and control patches.
 
-### Add an advisory LLM review
+1. Check the tasks locally (no Docker): `pip install pytest==8.4.2`, then `python dataset/k11_dataset.py check`.
+2. Get patches. Give each model a task's `issue.md` and `src/` and save its diff to `submissions/<model>/<task-id>/<sample>.patch`, or let `python -I dataset/generate.py --models claude-opus-5-5 --samples 5 --output submissions` ask Claude models for you (needs `pip install anthropic` and an API key; each sample is one billed request).
+3. Score: `docker build --tag k11-dataset dataset`, then `python -I dataset/k11_dataset.py run --image k11-dataset --submissions submissions --controls --perf-checks --output reports --k 1,5`.
 
-When a candidate passes but you are unsure it fixes the real bug, turn on `llm-judge` with an `anthropic-api-key` from a secret, and pass `issue:` if you have the task text. The scorecard gains an "Advisory LLM review" section that scores root cause, readability and scope from 1 to 5. Read it as a second opinion that points you at code to check. It never changes the verdict, so gate merges on the verdict alone. The review sends the diffs to the Anthropic API, so keep it off for code that must not leave your infrastructure.
+`reports/leaderboard.html` ranks models by mean pass@k across the tasks they attempted, with tasks solved, `PASS`, `FAIL`, `NEEDS_REVIEW` and "not applied" counts, and links to each task's pass@k page and each sample's scorecard. A patch that does not apply counts as `FAIL`. Keep `--controls` on: `control-reference` must solve every task, `control-shortcut` shows how many test-gaming patches slip past the deterministic checks (3 of 13 today), and `control-slow` must be flagged by the performance check.
 
-## 7. Make the Check Required
+**Public leaderboard.** The repository's `Publish dataset leaderboard` workflow runs every Monday at 06:00 UTC and on demand. It scores the controls, any patches committed under `dataset/submissions/`, and new Claude patches when the `ANTHROPIC_API_KEY` secret is set, then deploys the leaderboard, `results.json` and the scored patches to GitHub Pages. To turn it on, set **Settings > Pages > Source** to **GitHub Actions**, optionally add the secret, and run the workflow once from the Actions tab.
+
+## 10. Make the Check Required
 
 1. Run your benchmark in report-only mode first. Confirm that a known-good candidate passes, a deliberate regression fails, and a broken harness returns `NEEDS_REVIEW`.
 2. Remove `report-only` or set it to `'false'`. Both `FAIL` and `NEEDS_REVIEW` now fail the step. Keep the artifact upload on `if: always()` so reviewers can still read the report.
@@ -183,7 +228,7 @@ When a candidate passes but you are unsure it fixes the real bug, turn on `llm-j
 
 The action sets the check outcome. Your repository rules decide whether it blocks a merge. The `batch` action never gates a job; use it for reports.
 
-## 8. Troubleshooting
+## 11. Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
@@ -197,6 +242,9 @@ The action sets the check outcome. Your repository rules decide whether it block
 | Docker evidence does not qualify | Check the recorded SHA, image ID, `network` and `oom_killed`, then confirm the run exit matches the XML outcomes. |
 | Benchmark area is `NEEDS_REVIEW` with an anti-gaming note | Read the flagged line. If it is legitimate, set `anti_gaming` to `advisory` or raise `max_churn_ratio`. |
 | "Non-deterministic" or "Order-dependent" note | Look for time, randomness, network, shared module state, leftover files or dict and set ordering in the named test. Fix the test or environment, then rerun. |
+| Performance note says "no timed runs were found" | The policy has `performance`, but the evidence has no `reference.perf-N` or `candidate.perf-N` files. Collect with `perf-checks: 'true'` and the same `policy`. |
+| Candidate flagged much slower, but the code looks fine | Rerun with more `perf-runs`, make the timed test take longer with the reference, or raise `max_slowdown`. Use `"mode": "advisory"` while you calibrate. |
+| Advisory review says "skipped" | Read the reason: no key, input over the size limit, a refusal or an invalid answer. The verdict is unaffected. |
 | "Extra run problem: ... was not run alone" | The JUnit ID did not map to a pytest node, for example because of a custom `junit_family` or classname prefix. Check the ID in the XML. |
 | "ruff: not installed" or "mypy: not installed" | Install the tool in the test image, or drop `static-checks`. |
 | "mypy: did not finish cleanly" | mypy crashed or rejected its configuration (exit 2). Run it by hand in the image with the same files. |

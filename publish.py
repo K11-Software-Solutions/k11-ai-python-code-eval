@@ -16,6 +16,7 @@ SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 RULES = {
     "python-compile": ("Changed Python source does not compile", "error"),
     "python-quality": ("New Python code-quality finding", "warning"),
+    "python-performance": ("Possible slow pattern added by the patch (advisory)", "note"),
     "anti-gaming": ("Possible test gaming by the patch", "warning"),
     "git-scope": ("Protected or out-of-scope file changed", "error"),
     "static-check": ("New lint or type error under the repository's configuration", "error"),
@@ -53,7 +54,7 @@ def sarif(report, version="0"):
         region = {"startLine": item["line"]} if isinstance(item.get("line"), int) and item["line"] > 0 else {"startLine": 1}
         results.append({
             "ruleId": f"k11/{rule}", "ruleIndex": list(RULES).index(rule),
-            "level": "error" if item.get("level") == "error" else "warning",
+            "level": {"error": "error", "notice": "note"}.get(item.get("level"), "warning"),
             "message": {"text": item.get("message", "")},
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": item.get("path", ""), "uriBaseId": "%SRCROOT%"},
                                                 "region": region}}],

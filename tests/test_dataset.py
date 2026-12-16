@@ -68,7 +68,7 @@ class DatasetTests(unittest.TestCase):
     def test_patch_that_does_not_apply_counts_as_fail(self):
         task = self.tasks[0]
         bad = self.write_submission("model-a", task["id"], "1", "--- a/nope.py\n+++ b/nope.py\n@@ -1 +1 @@\n-x\n+y\n")
-        args = Namespace(k=[1], image="unused", memory="256m", timeout=60, static_checks=False)
+        args = Namespace(k=[1], image="unused", memory="256m", timeout=60, static_checks=False, perf_checks=False)
         summary = dataset.run_task(task, [("model-a", "1", bad)], args, self.root / "out")
         row = summary["models"][0]
         self.assertEqual((row["n"], row["pass"], row["fail"], row["not_applied"]), (1, 0, 1, 1))

@@ -1,0 +1,6 @@
+{
+  "id": "duplicate-ids",
+  "title": "Repeated IDs are reported more than once",
+  "difficulty": "medium",
+  "module": "dupes.py"
+}
