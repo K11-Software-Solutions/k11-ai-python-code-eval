@@ -167,6 +167,8 @@ class CollectTests(unittest.TestCase):
         go, cmd = commands
         self.assertIn("go test -json", " ".join(go))
         self.assertIn("GOCACHE=/tmp/k11-go-cache", go)
+        self.assertIn("/tmp:rw,exec,nosuid,size=2g", go)
+        self.assertEqual(cmd[cmd.index("--tmpfs") + 1], "/tmp")
         self.assertEqual(go[-1], "./...")
         self.assertIn("K11_JUNIT=/tmp/k11-results.xml", cmd)
         self.assertIn("mvn -q test", cmd[-2])

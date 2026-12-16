@@ -38,7 +38,8 @@ SNAPSHOT_LIMIT = 200_000_000
 PATCH_LIMIT = 5_000_000
 RUNNERS = {
     "pytest": {"script": SCRIPT, "args": "/suite"},
-    "go": {"script": 'cd /case && go test -json "$@"', "args": "./...",
+    # Go runs the test binary it builds in /tmp, so /tmp needs exec (Docker's --tmpfs default is noexec).
+    "go": {"script": 'cd /case && go test -json "$@"', "args": "./...", "tmpfs": "/tmp:rw,exec,nosuid,size=2g",
            "env": {"GOCACHE": "/tmp/k11-go-cache", "GOTMPDIR": "/tmp", "HOME": "/tmp", "GOTOOLCHAIN": "local",
                    "GOFLAGS": "-buildvcs=false", "CGO_ENABLED": "0"}},
     "jest": {"script": 'cd /case && jest --ci --json --watchman=false --cacheDirectory=/tmp/k11-jest "$@"', "args": "",
@@ -102,11 +103,12 @@ API_SCRIPT = ('cd /case && command -v python >/dev/null 2>&1 || exit 99; '
 
 
 def docker_command(name, image, case_dir, suite_dir=None, pytest_args=("/suite",), env=None,
-                   memory="512m", pids=128, cpus="1", suite_name="k11", plugin=False, script=SCRIPT, tools=False):
+                   memory="512m", pids=128, cpus="1", suite_name="k11", plugin=False, script=SCRIPT, tools=False,
+                   tmpfs="/tmp"):
     environment = {"PYTHONPATH": "/case", "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
     command = ["docker", "run", "--name", name, "--network", "none", "--read-only", "--cap-drop", "ALL",
                "--security-opt", "no-new-privileges", "--memory", memory, "--memory-swap", memory,
-               "--pids-limit", str(pids), "--cpus", str(cpus), "--tmpfs", "/tmp", *mount(case_dir, "/case")]
+               "--pids-limit", str(pids), "--cpus", str(cpus), "--tmpfs", tmpfs, *mount(case_dir, "/case")]
     if suite_dir:
         command += mount(suite_dir, "/suite")
     if plugin or tools:
@@ -271,7 +273,7 @@ def capture(repo, image, evidence, phase, sha, suite_dir=None, pytest_args=("/su
             name = f"k11-code-eval-{uuid4().hex}"
             command = docker_command(name, image, case_dir, suite_dir, list(pytest_args),
                                      {**runner_env, **(env or {}), **(run_env or {})}, plugin=plugin, script=script,
-                                     **settings)
+                                     tmpfs=spec.get("tmpfs", "/tmp"), **settings)
             code, stdout, stderr, details = run_container(command, name, timeout, stem)
             stdout, note = convert_output(runner, stdout, suite_name)
             return write_run(evidence, stem, sha, code, stdout, stderr + note, details, runner=runner, **extra)
