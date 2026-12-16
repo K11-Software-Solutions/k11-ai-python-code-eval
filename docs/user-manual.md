@@ -167,6 +167,10 @@ Each rerun or extra run costs one container. Start with `repeat: '3'` and order 
 
 `pass-at-k.html` shows a leaderboard per model with PASS, FAIL, NEEDS_REVIEW, ERROR and resolved counts and pass@k bars, then one row per candidate linking to its HTML scorecard. A sample counts as correct only on `PASS`. Resolved counts samples whose required tests passed before scope and anti-gaming checks, so the gap between the two shows how often a model games the tests or strays out of scope. pass@k uses the unbiased estimator `1 - C(n-c, k) / C(n, k)`; with n = 10, c = 3 and k = 1 it gives 0.3. Values of k larger than n show as n/a.
 
+### Add an advisory LLM review
+
+When a candidate passes but you are unsure it fixes the real bug, turn on `llm-judge` with an `anthropic-api-key` from a secret, and pass `issue:` if you have the task text. The scorecard gains an "Advisory LLM review" section that scores root cause, readability and scope from 1 to 5. Read it as a second opinion that points you at code to check. It never changes the verdict, so gate merges on the verdict alone. The review sends the diffs to the Anthropic API, so keep it off for code that must not leave your infrastructure.
+
 ## 7. Make the Check Required
 
 1. Run your benchmark in report-only mode first. Confirm that a known-good candidate passes, a deliberate regression fails, and a broken harness returns `NEEDS_REVIEW`.
