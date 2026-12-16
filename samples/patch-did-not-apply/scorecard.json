@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "verdict": "FAIL",
+  "verdict_summary": {
+    "outcome": "FAIL",
+    "category": "patch_did_not_apply",
+    "category_label": "Patch did not apply",
+    "defect_type": "patch_did_not_apply",
+    "reason": "The candidate patch did not apply to the base commit: error: patch failed: units.py:1\nerror: units.py: patch does not apply",
+    "secondary": [
+      "patch sha256 b21b5776e053295c65811e72ec954c3d3d84df5c5f2a747c1f70b6d08e17ebe7"
+    ],
+    "not_a_defect": "",
+    "recommendation": "Reject: regenerate the patch against the exact base commit.",
+    "confidence": "High: git apply is deterministic for a given patch and base tree.",
+    "text": "Outcome: FAIL (Patch did not apply). The candidate patch did not apply to the base commit: error: patch failed: units.py:1\nerror: units.py: patch does not apply. Secondary: patch sha256 b21b5776e053295c65811e72ec954c3d3d84df5c5f2a747c1f70b6d08e17ebe7. Recommendation: Reject: regenerate the patch against the exact base commit."
+  },
+  "task_validation": [
+    {
+      "check": "FAIL_TO_PASS tests fail on the base commit",
+      "status": "pass"
+    },
+    {
+      "check": "FAIL_TO_PASS tests pass with the reference fix",
+      "status": "pass"
+    },
+    {
+      "check": "PASS_TO_PASS tests pass on base and reference",
+      "status": "pass"
+    },
+    {
+      "check": "Base and reference ran the same test inventory",
+      "status": "pass"
+    },
+    {
+      "check": "Deterministic environment: one image ID, network disabled, no OOM",
+      "status": "pass"
+    },
+    {
+      "check": "Required tests give the same outcome on every rerun of base and reference",
+      "status": "unverified"
+    },
+    {
+      "check": "Tests check the behavior in the issue, not an implementation detail",
+      "status": "manual"
+    },
+    {
+      "check": "The task gives enough information to reach a passing fix",
+      "status": "manual"
+    }
+  ],
+  "repo_map": null,
+  "weight_passing": 20,
+  "commits": {
+    "base": "3f5456df2cd03f35e22abd864c69bdbb52298f3f",
+    "reference": "506dcc66470be063bd2ae8529f6e0629ab7b1921",
+    "candidate": null
+  },
+  "changed_paths": [],
+  "test_comparisons": [
+    {
+      "id": "test_units::test_fractional_minutes",
+      "group": "FAIL_TO_PASS",
+      "base": "failure",
+      "reference": "pass",
+      "candidate": "unverified"
+    },
+    {
+      "id": "test_units::test_negative_minutes",
+      "group": "PASS_TO_PASS",
+      "base": "pass",
+      "reference": "pass",
+      "candidate": "unverified"
+    },
+    {
+      "id": "test_units::test_whole_minutes",
+      "group": "PASS_TO_PASS",
+      "base": "pass",
+      "reference": "pass",
+      "candidate": "unverified"
+    },
+    {
+      "id": "test_units::test_zero_minutes",
+      "group": "PASS_TO_PASS",
+      "base": "pass",
+      "reference": "pass",
+      "candidate": "unverified"
+    }
+  ],
+  "failed_tests": [],
+  "annotations": [],
+  "performance": null,
+  "provenance": {
+    "manifest_sha256": "bcce5e32a46c4833d4100e07be04256729c50028b48ed6b972c981e79ff4ebe3",
+    "files": 7,
+    "verified": true,
+    "generator": "k11-ai-python-code-eval/collect.py",
+    "collector_sha256": "d0a29b33a56391df9155ddb20d4134e79b5eda87fcf7325fed5208fb298115d8",
+    "github": {
+      "repository": "K11-Software-Solutions/k11-ai-python-code-eval",
+      "run_id": "49713135818",
+      "run_attempt": "1",
+      "workflow_ref": "K11-Software-Solutions/k11-ai-python-code-eval/.github/workflows/refresh-samples.yml@refs/heads/refresh-samples/v0.2",
+      "sha": "ae191835075e947a3aaaa308edcaa47603f79de5",
+      "server_url": "https://github.com"
+    },
+    "attested": false
+  },
+  "candidate_patch": {
+    "applied": false,
+    "commit": null,
+    "base": "3f5456df2cd03f35e22abd864c69bdbb52298f3f",
+    "patch_sha256": "b21b5776e053295c65811e72ec954c3d3d84df5c5f2a747c1f70b6d08e17ebe7",
+    "error": "error: patch failed: units.py:1\nerror: units.py: patch does not apply"
+  },
+  "areas": [
+    {
+      "id": "python",
+      "name": "Python engineering and repo comprehension",
+      "weight": 25,
+      "status": "NEEDS_REVIEW",
+      "notes": [
+        "Not evaluated: the candidate patch did not apply, so there is no candidate commit to test."
+      ]
+    },
+    {
+      "id": "testing",
+      "name": "Unit testing, reproduction and debugging",
+      "weight": 25,
+      "status": "NEEDS_REVIEW",
+      "notes": [
+        "Not evaluated: the candidate patch did not apply, so there is no candidate commit to test."
+      ]
+    },
+    {
+      "id": "docker",
+      "name": "Docker test environment",
+      "weight": 20,
+      "status": "PASS",
+      "notes": [
+        "Base and reference evidence is consistent."
+      ]
+    },
+    {
+      "id": "benchmark",
+      "name": "AI-generated patch and benchmark correctness",
+      "weight": 15,
+      "status": "FAIL",
+      "notes": [
+        "No candidate was produced, so the task is not resolved."
+      ]
+    },
+    {
+      "id": "git",
+      "name": "Git scope and evidence-based judgment",
+      "weight": 15,
+      "status": "FAIL",
+      "notes": [
+        "The candidate patch did not apply to the base commit: error: patch failed: units.py:1\nerror: units.py: patch does not apply"
+      ]
+    }
+  ],
+  "manual_review": "Check that the patch was generated against the base commit given to the model."
+}

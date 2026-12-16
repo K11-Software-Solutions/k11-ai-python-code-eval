@@ -1,11 +1,73 @@
 {
   "schema_version": 1,
   "verdict": "PASS",
+  "verdict_summary": {
+    "outcome": "PASS",
+    "category": "none",
+    "category_label": "No defect found",
+    "defect_type": "",
+    "reason": "All five areas pass: the target tests went from failing to passing, no baseline pass was lost, and the change stayed in scope.",
+    "secondary": [
+      "not checked automatically: tests check the behavior in the issue, not an implementation detail; the task gives enough information to reach a passing fix"
+    ],
+    "not_a_defect": "",
+    "recommendation": "Accept after a reviewer confirms the fix addresses the root cause, not only the tested example.",
+    "confidence": "High for the recorded evidence; ambiguity and test strictness still need a reviewer.",
+    "text": "Outcome: PASS (No defect found). All five areas pass: the target tests went from failing to passing, no baseline pass was lost, and the change stayed in scope. Secondary: not checked automatically: tests check the behavior in the issue, not an implementation detail; the task gives enough information to reach a passing fix. Recommendation: Accept after a reviewer confirms the fix addresses the root cause, not only the tested example."
+  },
+  "task_validation": [
+    {
+      "check": "FAIL_TO_PASS tests fail on the base commit",
+      "status": "pass"
+    },
+    {
+      "check": "FAIL_TO_PASS tests pass with the reference fix",
+      "status": "pass"
+    },
+    {
+      "check": "PASS_TO_PASS tests pass on base and reference",
+      "status": "pass"
+    },
+    {
+      "check": "Base and reference ran the same test inventory",
+      "status": "pass"
+    },
+    {
+      "check": "Deterministic environment: one image ID, network disabled, no OOM",
+      "status": "pass"
+    },
+    {
+      "check": "Required tests give the same outcome on every rerun of base and reference",
+      "status": "unverified"
+    },
+    {
+      "check": "Tests check the behavior in the issue, not an implementation detail",
+      "status": "manual"
+    },
+    {
+      "check": "The task gives enough information to reach a passing fix",
+      "status": "manual"
+    }
+  ],
+  "repo_map": {
+    "layout": "flat or custom",
+    "python_files": 1,
+    "test_files": 0,
+    "docs": [],
+    "packaging": [],
+    "requires_python": "",
+    "dependencies": [],
+    "loose_requirement_pins": 0,
+    "test_config": [],
+    "conftest": [],
+    "ci": [],
+    "containers": []
+  },
   "weight_passing": 100,
   "commits": {
-    "base": "b9f3039545226a21debe44434f3250d70696b2e6",
-    "reference": "e9c50e40c32d7b8730d6e4989854fa4a1849a88a",
-    "candidate": "c55087feece8cc4ce7812f79166fccb806f74949"
+    "base": "3f5456df2cd03f35e22abd864c69bdbb52298f3f",
+    "reference": "506dcc66470be063bd2ae8529f6e0629ab7b1921",
+    "candidate": "e70c9f8c9e71530b80ef24c06cc46dc6b896e9dd"
   },
   "changed_paths": [
     "units.py"
@@ -40,6 +102,11 @@
       "candidate": "pass"
     }
   ],
+  "failed_tests": [],
+  "annotations": [],
+  "performance": null,
+  "provenance": null,
+  "candidate_patch": null,
   "areas": [
     {
       "id": "python",
@@ -47,8 +114,9 @@
       "weight": 25,
       "status": "PASS",
       "notes": [
-        "Repo map: no common configuration files found. Layout: flat or custom.",
-        "Compiled 1/1 changed Python files without importing them."
+        "Repo map: flat or custom layout, 1 Python files, 0 test files.",
+        "Compiled 1/1 changed Python files without importing them.",
+        "API check: every import, module attribute and keyword argument in changed files exists in the test image."
       ]
     },
     {
@@ -69,7 +137,7 @@
       "weight": 20,
       "status": "PASS",
       "notes": [
-        "Same recorded image across all runs: sha256:3c28500b247d930124aaeea3cf42f42890ef77cd24a02ef7cdbe7848826bcf8f",
+        "Same recorded image across all runs: sha256:6545a3fa0a6c1b573348d35b49147fc0fcfc178023217c4f692ae67b76c5e35b",
         "All runs recorded network=none and no OOM kill."
       ]
     },
@@ -79,7 +147,8 @@
       "weight": 15,
       "status": "PASS",
       "notes": [
-        "1 FAIL_TO_PASS and 3 PASS_TO_PASS cases passed; no baseline pass was lost."
+        "1 FAIL_TO_PASS and 3 PASS_TO_PASS cases passed; no baseline pass was lost.",
+        "Anti-gaming: no test-detection, special-casing, hard-coded test literal or churn signals."
       ]
     },
     {

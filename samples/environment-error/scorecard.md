@@ -2,13 +2,30 @@
 
 Passing area weights: 40/100. All five areas must pass.
 
-- Base: `b9f3039545226a21debe44434f3250d70696b2e6`
-- Reference: `e9c50e40c32d7b8730d6e4989854fa4a1849a88a`
-- Candidate: `c55087feece8cc4ce7812f79166fccb806f74949`
+- Base: `3f5456df2cd03f35e22abd864c69bdbb52298f3f`
+- Reference: `506dcc66470be063bd2ae8529f6e0629ab7b1921`
+- Candidate: `e70c9f8c9e71530b80ef24c06cc46dc6b896e9dd`
+
+## Verdict
+
+**Environment issue.** Outcome: NEEDS DECISION (Environment issue). The evidence does not support judging the code: candidate: exit 2: interrupted or collection error. Secondary: not checked automatically: tests check the behavior in the issue, not an implementation detail; the task gives enough information to reach a passing fix. The patch is not counted as defective because the failure is in the run, not in an assertion. Base and reference ran cleanly, so check whether the patch itself breaks import or collection. Recommendation: Fix the harness or environment and rerun before judging the patch.
+
+_Confidence:_ Low for the patch itself until the evidence or task is fixed.
+
+## Task validation
+
+- PASS: FAIL_TO_PASS tests fail on the base commit
+- PASS: FAIL_TO_PASS tests pass with the reference fix
+- PASS: PASS_TO_PASS tests pass on base and reference
+- PASS: Base and reference ran the same test inventory
+- FAIL: Deterministic environment: one image ID, network disabled, no OOM
+- UNVERIFIED: Required tests give the same outcome on every rerun of base and reference
+- MANUAL: Tests check the behavior in the issue, not an implementation detail
+- MANUAL: The task gives enough information to reach a passing fix
 
 ## Python engineering and repo comprehension (25%): PASS
 
-- Repo map: no common configuration files found. Layout: flat or custom.
+- Repo map: flat or custom layout, 1 Python files, 0 test files.
 - Compiled 1/1 changed Python files without importing them.
 
 ## Unit testing, reproduction and debugging (25%): NEEDS_REVIEW
@@ -22,6 +39,7 @@ Passing area weights: 40/100. All five areas must pass.
 ## AI-generated patch and benchmark correctness (15%): NEEDS_REVIEW
 
 - No verified benchmark verdict is possible yet.
+- Anti-gaming: no test-detection, special-casing, hard-coded test literal or churn signals.
 
 ## Git scope and evidence-based judgment (15%): PASS
 

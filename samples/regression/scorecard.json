@@ -1,11 +1,73 @@
 {
   "schema_version": 1,
   "verdict": "FAIL",
+  "verdict_summary": {
+    "outcome": "FAIL",
+    "category": "implementation_defect",
+    "category_label": "Implementation defect",
+    "defect_type": "failing_tests",
+    "reason": "Required behavior does not hold on the candidate: test_units::test_zero_minutes did not pass.",
+    "secondary": [
+      "not checked automatically: tests check the behavior in the issue, not an implementation detail; the task gives enough information to reach a passing fix"
+    ],
+    "not_a_defect": "If a failing test asserts more than the task asks (exact text, internal detail), reclassify as a flawed or overly strict test.",
+    "recommendation": "Reject, or fix the test if it is overly strict.",
+    "confidence": "High for the recorded evidence; ambiguity and test strictness still need a reviewer.",
+    "text": "Outcome: FAIL (Implementation defect). Required behavior does not hold on the candidate: test_units::test_zero_minutes did not pass. Secondary: not checked automatically: tests check the behavior in the issue, not an implementation detail; the task gives enough information to reach a passing fix. If a failing test asserts more than the task asks (exact text, internal detail), reclassify as a flawed or overly strict test. Recommendation: Reject, or fix the test if it is overly strict."
+  },
+  "task_validation": [
+    {
+      "check": "FAIL_TO_PASS tests fail on the base commit",
+      "status": "pass"
+    },
+    {
+      "check": "FAIL_TO_PASS tests pass with the reference fix",
+      "status": "pass"
+    },
+    {
+      "check": "PASS_TO_PASS tests pass on base and reference",
+      "status": "pass"
+    },
+    {
+      "check": "Base and reference ran the same test inventory",
+      "status": "pass"
+    },
+    {
+      "check": "Deterministic environment: one image ID, network disabled, no OOM",
+      "status": "pass"
+    },
+    {
+      "check": "Required tests give the same outcome on every rerun of base and reference",
+      "status": "unverified"
+    },
+    {
+      "check": "Tests check the behavior in the issue, not an implementation detail",
+      "status": "manual"
+    },
+    {
+      "check": "The task gives enough information to reach a passing fix",
+      "status": "manual"
+    }
+  ],
+  "repo_map": {
+    "layout": "flat or custom",
+    "python_files": 1,
+    "test_files": 0,
+    "docs": [],
+    "packaging": [],
+    "requires_python": "",
+    "dependencies": [],
+    "loose_requirement_pins": 0,
+    "test_config": [],
+    "conftest": [],
+    "ci": [],
+    "containers": []
+  },
   "weight_passing": 60,
   "commits": {
-    "base": "b9f3039545226a21debe44434f3250d70696b2e6",
-    "reference": "e9c50e40c32d7b8730d6e4989854fa4a1849a88a",
-    "candidate": "1bcb9fb989b2eb52f30d2ae521da02f64be4047a"
+    "base": "3f5456df2cd03f35e22abd864c69bdbb52298f3f",
+    "reference": "506dcc66470be063bd2ae8529f6e0629ab7b1921",
+    "candidate": "deb2cd80099fa0b4ccdc62547bcb603cad573a09"
   },
   "changed_paths": [
     "units.py"
@@ -40,6 +102,13 @@
       "candidate": "failure"
     }
   ],
+  "failed_tests": [
+    "test_units::test_zero_minutes"
+  ],
+  "annotations": [],
+  "performance": null,
+  "provenance": null,
+  "candidate_patch": null,
   "areas": [
     {
       "id": "python",
@@ -47,7 +116,7 @@
       "weight": 25,
       "status": "PASS",
       "notes": [
-        "Repo map: no common configuration files found. Layout: flat or custom.",
+        "Repo map: flat or custom layout, 1 Python files, 0 test files.",
         "Compiled 1/1 changed Python files without importing them."
       ]
     },
@@ -70,7 +139,7 @@
       "weight": 20,
       "status": "PASS",
       "notes": [
-        "Same recorded image across all runs: sha256:3c28500b247d930124aaeea3cf42f42890ef77cd24a02ef7cdbe7848826bcf8f",
+        "Same recorded image across all runs: sha256:6545a3fa0a6c1b573348d35b49147fc0fcfc178023217c4f692ae67b76c5e35b",
         "All runs recorded network=none and no OOM kill."
       ]
     },
@@ -80,7 +149,8 @@
       "weight": 15,
       "status": "FAIL",
       "notes": [
-        "The qualified task did not resolve cleanly. Inspect the failing tests before classifying the cause."
+        "The qualified task did not resolve cleanly. Inspect the failing tests before classifying the cause.",
+        "Anti-gaming: no test-detection, special-casing, hard-coded test literal or churn signals."
       ]
     },
     {
