@@ -22,6 +22,9 @@ inputs:
   head:
     description: Full candidate commit SHA. Leave empty when the evidence came from the collector's candidate-patch, which records the commit it built (or that the patch did not apply).
     default: ''
+  trace:
+    description: Optional path to the agent's trace of this run (k11 trace v1 JSON Lines or a Claude Code transcript). Adds an agent-trace audit to the scorecard; advisory unless the policy sets trace_audit.mode to enforce.
+    default: ''
   verify-attestation:
     description: Set true to verify the signed GitHub attestation of the evidence manifest.json (from the collector's attest input) before scoring. Needs gh and the attestation in this repository.
     default: 'false'
@@ -136,6 +139,7 @@ runs:
         BASE_SHA: ${{ inputs.base }}
         REFERENCE_SHA: ${{ inputs.reference }}
         HEAD_SHA: ${{ inputs.head }}
+        TRACE_PATH: ${{ inputs.trace }}
         REPORT_PATH: ${{ inputs.output }}
         REPORT_ONLY: ${{ inputs.report-only }}
         ANNOTATIONS: ${{ inputs.annotations }}
@@ -155,6 +159,7 @@ runs:
         flags=()
         if [[ "$REPORT_ONLY" == true ]]; then flags+=(--report-only); fi
         if [[ -n "$HEAD_SHA" ]]; then flags+=(--head "$HEAD_SHA"); fi
+        if [[ -n "$TRACE_PATH" ]]; then flags+=(--trace "$TRACE_PATH"); fi
         if [[ "$VERIFY_ATTESTATION" == true ]]; then
           if ! GH_TOKEN="$K11_TOKEN" gh attestation verify "$EVIDENCE_PATH/manifest.json" --repo "$TARGET_REPO" >&2; then
             echo "::error title=K11 AI Python Code Eval::The evidence manifest has no valid signed attestation from $TARGET_REPO; not scoring."

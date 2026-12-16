@@ -150,6 +150,61 @@
         "type": "object"
       },
       "description": "Settings per check name, passed to the check."
+    },
+    "trace_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Agent-trace audit options (see k11_eval/trace.py). Advisory by default.",
+      "properties": {
+        "mode": {
+          "enum": [
+            "advisory",
+            "enforce",
+            "off"
+          ],
+          "description": "advisory (default) reports only; enforce makes high-severity findings NEEDS_REVIEW; off skips the audit."
+        },
+        "required": {
+          "type": "boolean",
+          "description": "true: a missing or unreadable trace makes the verdict NEEDS_REVIEW."
+        },
+        "test_commands": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Extra regular expressions for commands that run tests."
+        },
+        "allow_commands": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Regular expressions for commands to leave out of the audit."
+        }
+      }
+    },
+    "mutation": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Mutation testing of the task's tests (collector --mutation-checks).",
+      "properties": {
+        "min_score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Share of mutants the tests must kill (default 0.8)."
+        },
+        "mode": {
+          "enum": [
+            "advisory",
+            "enforce"
+          ],
+          "description": "advisory (default) reports a weak score; enforce makes it NEEDS_REVIEW."
+        }
+      }
     }
   }
 }

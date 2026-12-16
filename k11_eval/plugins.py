@@ -59,6 +59,8 @@ class CheckContext:
     areas: dict[str, dict[str, Any]]
     settings: dict[str, Any]
     """This check's entry in the policy's "check_settings", or {}."""
+    inputs: dict[str, Path] = field(default_factory=dict)
+    """Extra files given to the scorer, such as {"trace": Path} from --trace."""
 
     def read_file(self, phase: str, path: str) -> bytes | None:
         """A file's bytes at the base, reference or candidate commit, read from Git objects; None if absent."""

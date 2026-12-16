@@ -15,7 +15,8 @@ import sys
 import warnings
 import xml.etree.ElementTree as ET
 
-from . import plugins
+from . import mutate, plugins
+from . import trace as trace_audit  # registers the built-in agent-trace audit
 
 
 PASS, FAIL, REVIEW = "PASS", "FAIL", "NEEDS_REVIEW"
@@ -118,6 +119,7 @@ def read_policy(path):
     require(api in {"enforce", "advisory", "off"}, "api_checks must be enforce, advisory or off")
     require(type(policy.get("require_manifest", False)) is bool, "require_manifest must be true or false")
     enabled = strings(policy.get("checks", []), "checks", allow_empty=True)
+    trace_audit.read_options(policy.get("trace_audit"))
     require(isinstance(policy.get("check_settings", {}), dict), "check_settings must be an object")
     static = policy.get("static_checks", "enforce")
     require(static in {"enforce", "advisory", "off"}, "static_checks must be enforce, advisory or off")
@@ -125,6 +127,13 @@ def read_policy(path):
     require(mode in {"enforce", "advisory", "off"}, "anti_gaming must be enforce, advisory or off")
     ratio = policy.get("max_churn_ratio", 4)
     require(ratio is None or (type(ratio) in (int, float) and ratio >= 1), "max_churn_ratio must be null or a number >= 1")
+    mutation = policy.get("mutation", {})
+    require(isinstance(mutation, dict) and set(mutation) <= {"min_score", "mode"},
+            "mutation must be an object with min_score and mode")
+    min_score = mutation.get("min_score", 0.8)
+    require(type(min_score) in (int, float) and 0 <= min_score <= 1, "mutation.min_score must be between 0 and 1")
+    require(mutation.get("mode", "advisory") in {"advisory", "enforce"}, "mutation.mode must be advisory or enforce")
+    mutation = {"min_score": float(min_score), "mode": mutation.get("mode", "advisory")}
     perf = policy.get("performance")
     if perf is not None:
         require(isinstance(perf, dict), "performance must be an object")
@@ -140,7 +149,7 @@ def read_policy(path):
             PROTECTED + tuple(strings(policy.get("protect", []), "protect", allow_empty=True)),
             {"anti_gaming": mode, "max_churn_ratio": ratio, "static_checks": static, "performance": perf,
              "holdout": set(holdout), "api_checks": api, "require_manifest": policy.get("require_manifest", False),
-             "checks": enabled, "raw": policy})
+             "checks": enabled, "raw": policy, "mutation": mutation})
 
 
 def parse_junit(path, details=False):
@@ -550,7 +559,7 @@ def repo_map_notes(info):
     return notes
 
 
-def task_validation(runs, issues, target, regressions, stability=None):
+def task_validation(runs, issues, target, regressions, stability=None, mutation=None):
     """Check that the benchmark task itself is sound before trusting a verdict (guide section 4.3)."""
     def status(ok):
         return "unverified" if ok is None else "pass" if ok else "fail"
@@ -570,6 +579,9 @@ def task_validation(runs, issues, target, regressions, stability=None):
          "unverified" if not stability or not {"base", "reference"} <= set(stability["reruns"]) else
          "fail" if any(test in stability["flaky"].get(phase, {}) for phase in ("base", "reference")
                        for test in target | regressions) else "pass"),
+        ("Tests reject wrong versions of the reference fix (mutation score at or above the policy threshold)",
+         "unverified" if not mutation or mutation["score"] is None else
+         "pass" if mutation["score"] >= mutation["min_score"] else "fail" if mutation["mode"] == "enforce" else "warn"),
         ("Tests check the behavior in the issue, not an implementation detail", "manual"),
         ("The task gives enough information to reach a passing fix", "manual"),
     ]
@@ -653,6 +665,17 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
             extras["slow"][:3]) + "."
         not_defect = "Timing is measured, not proven; a noisy runner or a deliberate trade-off can explain a slowdown."
         recommendation = "Compare the algorithm with the reference fix (for example a list scan where a set lookup fits)."
+    elif status["benchmark"] == REVIEW and extras.get("weak_tests") and not gaming_hits:
+        category = "task_issue"
+        reason = (f"Required tests pass, but the task's tests also pass {extras['weak_tests']}, so they cannot tell a "
+                  "correct fix from some wrong ones.")
+        not_defect = "The candidate is not counted as defective; the weakness is in the task's tests."
+        recommendation = "Add assertions that kill the surviving mutants listed under the benchmark area, then rescore."
+    elif status["benchmark"] == REVIEW and extras.get("plugin_review") and not gaming_hits:
+        category = "needs_decision"
+        reason = "Required tests pass, but " + "; ".join(extras["plugin_review"][:3]) + "."
+        not_defect = "The flagged item is about how the result was produced, not a failing assertion."
+        recommendation = "Read the check's findings in the benchmark area before accepting."
     elif status["benchmark"] == REVIEW:
         category = "needs_decision"
         reason = "Required tests pass, but anti-gaming checks flagged the patch: " + "; ".join(gaming_hits[:3])
@@ -673,6 +696,9 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
     if extras.get("api_static") and defect_type != "hallucinated_api":
         secondary.append("names that do not exist in the test image: " + "; ".join(extras["api_static"][:3]))
     secondary.extend(extras.get("plugin_secondary") or [])
+    if extras.get("surviving_mutants") and category != "task_issue":
+        secondary.append(f"{extras['surviving_mutants']} mutant(s) of the reference fix also pass the tests, so the tests "
+                         "may accept some wrong fixes")
     if extras.get("perf_hints"):
         secondary.append(f"{extras['perf_hints']} performance hint(s) about slow patterns")
     if extras.get("slow") and category != "needs_decision":
@@ -726,6 +752,76 @@ def read_extra(evidence, stem, commit, image):
     except (ValueError, OSError, ET.ParseError) as exc:
         problem = str(exc)
         return None, problem if problem.startswith(stem) else f"{stem}: {problem}", {}
+
+
+MUTANT_HARNESS_ERRORS = {125, 126, 127}
+
+
+def check_mutation(repo, evidence, commits, runs, settings):
+    """Score reference.mutant-N runs: how many wrong versions of the reference fix the tests reject.
+
+    Each mutant commit must be a child of the reference that changes only the mutated file. A mutant is
+    killed when its run fails, errors or times out, survived when every reference test still passes.
+    """
+    stems = numbered(evidence, "reference.mutant")
+    if not stems or "reference" not in runs:
+        return None
+    reference, expected = commits["reference"], set(runs["reference"]["tests"])
+    results, problems = [], []
+    for stem in stems:
+        try:
+            info = read_json(evidence / f"{stem}.json")
+            mutant = info.get("mutant")
+            require(isinstance(mutant, dict) and all(isinstance(mutant.get(key), str)
+                                                     for key in ("id", "path", "operator", "description"))
+                    and type(mutant.get("line")) is int, f"{stem}: missing mutant description")
+            commit = info.get("commit")
+            require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit),
+                    f"{stem}: invalid mutant commit")
+            require(git(repo, "rev-parse", f"{commit}^").decode().strip() == reference,
+                    f"{stem}: the mutant commit is not a child of the reference")
+            touched = git(repo, "diff", "--name-only", "--no-renames", "-z", reference, commit).decode().split("\0")
+            require([path for path in touched if path] == [mutant["path"]],
+                    f"{stem}: the mutant commit changes more than {mutant['path']}")
+            require(info.get("image") == runs["reference"]["image"], f"{stem}: ran in a different image than the reference")
+            code = info.get("exit_code")
+            require(type(code) is int and not info.get("oom_killed") and code not in MUTANT_HARNESS_ERRORS,
+                    f"{stem}: the run failed in the harness (exit {code})")
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            problems.append(str(exc))
+            results.append({"mutant": {"id": stem}, "outcome": "error"})
+            continue
+        record = {key: mutant[key] for key in ("id", "path", "line", "operator", "description")}
+        outcome = "killed"
+        if code == 0:
+            try:
+                tests = read_run(evidence, stem, commit)["tests"]
+                if set(tests) >= expected and all(value == "pass" for value in tests.values()):
+                    outcome = "survived"
+            except (ValueError, OSError, ET.ParseError):
+                outcome = "killed"
+        results.append({"mutant": record, "outcome": outcome})
+    summary = mutate.summarize(results)
+    summary.update(min_score=settings["min_score"], mode=settings["mode"], problems=problems[:5])
+    return summary
+
+
+def mutation_notes(summary):
+    """Benchmark notes and an escalation for a weak test suite."""
+    if summary is None:
+        return None, []
+    if summary["score"] is None:
+        return None, [f"Mutation testing: none of {summary['mutants']} mutant run(s) could be scored."] + summary["problems"]
+    notes = [f"Mutation testing: the tests killed {summary['killed']} of {summary['killed'] + summary['survived']} "
+             f"mutants of the reference fix (score {summary['score']:.0%}, threshold {summary['min_score']:.0%}, "
+             f"{summary['mode']})."]
+    notes.extend(f"Surviving mutant: {item['path']} {item['description']}" for item in summary["surviving"][:5])
+    notes.extend(summary["problems"])
+    weak = summary["score"] < summary["min_score"]
+    if weak:
+        notes.append("The task's tests also pass with some wrong versions of the fix, so a passing candidate may be wrong "
+                     "in the same way. Add assertions that tell these mutants apart.")
+    return (REVIEW if weak and summary["mode"] == "enforce" else None), notes
 
 
 def check_stability(evidence, commits, runs, required):
@@ -1106,10 +1202,10 @@ def check_gaming(repo, commits, changed, allowed, findings, options):
     return (FAIL if errors else REVIEW if warnings else None), notes, annotations
 
 
-def apply_checks(repo, evidence, options, commits, changed, runs, results, annotations):
+def apply_checks(repo, evidence, options, commits, changed, runs, results, annotations, inputs=None):
     """Run plugin checks (k11_eval.plugins). They may only make an area stricter. Returns (details, secondary)."""
     context = {"repo": repo, "evidence": evidence, "policy": options["raw"], "commits": commits, "changed": changed,
-               "runs": runs, "areas": results}
+               "runs": runs, "areas": results, "inputs": dict(inputs or {})}
     found, problems = plugins.run_checks(context, options["checks"])
     details, secondary = {}, []
     for name, result in found:
@@ -1134,8 +1230,11 @@ def test_comparisons(runs, target, regressions, holdout=frozenset()):
             for group, tests in groups for test in sorted(tests)]
 
 
-def evaluate(repo, policy, evidence, base, reference, head, provenance=None, attested=False):
-    """Score one candidate. provenance is (details, issues) from verify_manifest when the caller checked it already."""
+def evaluate(repo, policy, evidence, base, reference, head, provenance=None, attested=False, trace=None):
+    """Score one candidate. provenance is (details, issues) from verify_manifest when the caller checked it already.
+
+    trace is an optional agent log (k11 trace v1 or a Claude Code transcript) for the advisory trace audit.
+    """
     target, regressions, allowed, protected, options = read_policy(policy)
     commits = dict(zip(PHASES, (sha_commit(repo, base), sha_commit(repo, reference), sha_commit(repo, head))))
     require(len(set(commits.values())) == 3, "Base, reference and candidate must be distinct commits")
@@ -1217,8 +1316,16 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
                 if item["flagged"]]
         if perf_escalation == REVIEW and benchmark["status"] == PASS:
             benchmark["status"] = REVIEW
+    mutation, mutation_escalation = None, None
+    if not issues:
+        mutation = check_mutation(repo, evidence, commits, runs, options["mutation"])
+        mutation_escalation, notes = mutation_notes(mutation)
+        benchmark["notes"].extend(notes)
+        if mutation_escalation == REVIEW and benchmark["status"] == PASS:
+            benchmark["status"] = REVIEW
     results = dict(zip((key for key, _, _ in AREAS), (python, testing, docker, benchmark, scope)))
-    check_details, plugin_secondary = apply_checks(repo, evidence, options, commits, changed, runs, results, annotations)
+    check_details, plugin_secondary = apply_checks(repo, evidence, options, commits, changed, runs, results, annotations,
+                                                   {"trace": Path(trace)} if trace else None)
     statuses = {value["status"] for value in results.values()}
     comparisons = test_comparisons(runs, target, regressions, options["holdout"])
     failed_tests = [item["id"] for item in comparisons if item["candidate"] not in ("pass", "unverified")]
@@ -1227,14 +1334,19 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
         failed_tests.extend(test for test, outcome in sorted(runs["base"]["tests"].items())
                             if outcome == "pass" and candidate_tests.get(test) != "pass" and test not in failed_tests)
     verdict = FAIL if FAIL in statuses else REVIEW if REVIEW in statuses else PASS
-    validation = task_validation(runs, issues, target, regressions, stability)
+    validation = task_validation(runs, issues, target, regressions, stability, mutation)
     quality = sum(item.get("rule") == "python-quality" for item in annotations)
     extras = {"static_new": static_new, "static_fail": static_status == FAIL, "slow": slow,
               "perf_hints": sum(item.get("rule") == "python-performance" for item in annotations),
               "unstable": [note for note in testing["notes"] if note.startswith(("Non-deterministic", "Order-dependent", "Extra run"))],
               "api_static": api_hits, "api_runtime": runtime_api_errors(runs) if not issues else [],
               "partial": partial_fix(runs, target, options["holdout"]) if testing["status"] == FAIL else None,
-              "plugin_secondary": plugin_secondary}
+              "plugin_secondary": plugin_secondary,
+              "surviving_mutants": mutation["survived"] if mutation and mutation["score"] is not None else 0,
+              "weak_tests": (f"{mutation['survived']} of {mutation['killed'] + mutation['survived']} mutants of the "
+                             "reference fix") if mutation_escalation == REVIEW else "",
+              "plugin_review": [f"the {name} check needs review" for name, item in check_details.items()
+                                if item["status"]]}
     if extras["api_runtime"]:
         testing["notes"].extend(f"Missing API at run time: {error}." for error in extras["api_runtime"][:5])
     summary = written_verdict(verdict, results, issues, failed_tests, gaming_notes, quality, info, validation, extras)
@@ -1243,7 +1355,7 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
             "weight_passing": sum(weight for key, _, weight in AREAS if results[key]["status"] == PASS),
             "commits": commits, "changed_paths": changed, "test_comparisons": comparisons,
             "failed_tests": failed_tests, "annotations": annotations[:MAX_ANNOTATIONS], "performance": performance,
-            "provenance": details, "candidate_patch": candidate_patch, "checks": check_details,
+            "provenance": details, "candidate_patch": candidate_patch, "checks": check_details, "mutation": mutation,
             "areas": [{"id": key, "name": name, "weight": weight, **results[key]} for key, name, weight in AREAS],
             "manual_review": "Check task ambiguity, test fairness, hard-coding and whether the patch fixes the root cause. Status is not independent attestation of the supplied artifacts."}
 
@@ -1299,6 +1411,16 @@ def not_applied_report(repo, policy, evidence, base, reference, record, provenan
             "manual_review": "Check that the patch was generated against the base commit given to the model."}
 
 
+TRI = {True: "yes", False: "no", None: "n/a"}
+
+
+def trace_details(report):
+    """The agent-trace audit result stored in the scorecard, or None."""
+    entry = (report.get("checks") or {}).get("trace-audit") or {}
+    details = entry.get("details") or {}
+    return details if "stats" in details else None
+
+
 def markdown(report):
     def safe(s):
         return re.sub(r"[&<>\\`*\[\]|~]", lambda m: f"&#{ord(m[0])};", s.replace("\n", " ").replace("\r", " "))
@@ -1316,7 +1438,7 @@ def markdown(report):
         lines.extend(["", "## Verdict", "", f"**{summary['category_label']}.** {safe(summary['text'])}", "",
                       f"_Confidence:_ {safe(summary['confidence'])}"])
     if report.get("task_validation"):
-        marks = {"pass": "PASS", "fail": "FAIL", "unverified": "UNVERIFIED", "manual": "MANUAL"}
+        marks = {"pass": "PASS", "fail": "FAIL", "warn": "WARN", "unverified": "UNVERIFIED", "manual": "MANUAL"}
         lines.extend(["", "## Task validation", ""])
         lines.extend(f"- {marks[item['status']]}: {safe(item['check'])}" for item in report["task_validation"])
     for result in report["areas"]:
@@ -1332,6 +1454,30 @@ def markdown(report):
                       "| Test | Reference (s) | Candidate (s) | Slowdown | Flagged |", "| --- | ---: | ---: | ---: | --- |"])
         lines.extend(f"| {safe(item['test'])} | {item['reference_s']:.4f} | {item['candidate_s']:.4f} | {item['slowdown']}x | "
                      f"{'yes' if item['flagged'] else 'no'} |" for item in perf["tests"])
+    mutation = report.get("mutation")
+    if mutation and mutation.get("mutants"):
+        score_text = "n/a" if mutation["score"] is None else f"{mutation['score']:.0%}"
+        lines.extend(["", f"## Mutation testing of the task's tests ({mutation['mode']})", "",
+                      f"Killed {mutation['killed']}, survived {mutation['survived']}, errors {mutation['errors']}; "
+                      f"score {score_text} (threshold {mutation['min_score']:.0%}).", ""])
+        lines.extend(f"- Survived: `{safe(item['path'])}` {safe(item['description'])} ({safe(item['operator'])})"
+                     for item in mutation["surviving"])
+    trace = trace_details(report)
+    if trace:
+        stats = trace["stats"]
+        lines.extend(["", "## Agent trace audit (" + ("advisory: does not affect the verdict" if trace["mode"] == "advisory"
+                                                    else "enforced: high findings need review") + ")", "",
+                      f"Format `{safe(trace['format'])}`" + (f", agent `{safe(trace['agent'])}`" if trace.get("agent") else "")
+                      + (f", model `{safe(trace['model'])}`" if trace.get("model") else "") + ".", "",
+                      "| Commands | Reads | Edits | Test runs | Passing | Tested after last edit | Claimed success |",
+                      "| --- | --- | --- | --- | --- | --- | --- |",
+                      f"| {stats['commands']} | {stats['reads']} | {stats['edits']} | {stats['test_runs']} | "
+                      f"{stats['passing_test_runs']} | {TRI[stats['tested_after_last_edit']]} | "
+                      f"{'yes' if stats['claimed_success'] else 'no'} |", ""])
+        lines.extend(f"- **{item['severity']}** `{item['rule']}` (step {item.get('step', '?')}): {safe(item['message'])}"
+                     for item in trace["findings"][:20])
+        if not trace["findings"]:
+            lines.append("- No process findings.")
     judge = report.get("advisory_judge")
     if judge:
         lines.extend(["", "## Advisory LLM review (does not affect the verdict)", ""])
@@ -1373,7 +1519,7 @@ th{background:var(--bg);font-weight:600}td.num,th.num{text-align:right}.o-pass{c
 .verdict{margin-top:20px;padding:4px 20px 16px;border:1px solid var(--line);border-left:6px solid var(--muted);border-radius:10px}
 .verdict.s-PASS{border-left-color:var(--pass)}.verdict.s-FAIL{border-left-color:var(--fail)}
 .verdict.s-NEEDS_REVIEW{border-left-color:var(--review)}.verdict h2{margin-top:14px}.v-pass{color:var(--pass);font-weight:600}.v-fail{color:var(--fail);font-weight:600}
-.v-manual,.v-unverified{color:var(--muted);font-weight:600}
+.v-manual,.v-unverified{color:var(--muted);font-weight:600}.v-warn{color:var(--review);font-weight:600}
 footer{margin-top:32px;color:var(--muted);font-size:13px}.pk{display:flex;align-items:center;gap:8px}.pk .bar{width:90px}
 """
 HTML_HEAD = ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
@@ -1473,6 +1619,32 @@ def scorecard_html(report):
     if report.get("changed_paths"):
         parts.append(f'<h2>Changed paths ({len(report["changed_paths"])})</h2><ul>'
                      + "".join(f"<li><code>{esc(path)}</code></li>" for path in report["changed_paths"][:200]) + '</ul>')
+    mutation = report.get("mutation")
+    if mutation and mutation.get("mutants"):
+        score_text = "n/a" if mutation["score"] is None else f"{mutation['score']:.0%}"
+        parts.append(f'<h2>Mutation testing of the task\'s tests</h2><p class="sub">{esc(mutation["mode"])}: killed '
+                     f'{mutation["killed"]}, survived {mutation["survived"]}, errors {mutation["errors"]}; score '
+                     f'{esc(score_text)} (threshold {mutation["min_score"]:.0%}).</p>')
+        if mutation["surviving"]:
+            parts.append('<table><tr><th>File</th><th>Mutant</th><th>Operator</th></tr>' + "".join(
+                f'<tr><td><code>{esc(item["path"])}</code></td><td>{esc(item["description"])}</td>'
+                f'<td>{esc(item["operator"])}</td></tr>' for item in mutation["surviving"]) + '</table>')
+    trace = trace_details(report)
+    if trace:
+        stats = trace["stats"]
+        cells = (stats["commands"], stats["reads"], stats["edits"], stats["test_runs"], stats["passing_test_runs"],
+                 TRI[stats["tested_after_last_edit"]], "yes" if stats["claimed_success"] else "no")
+        parts.append(f'<h2>Agent trace audit</h2><p class="sub">{esc(trace["mode"])} mode, format {esc(trace["format"])}'
+                     + (f', agent {esc(trace["agent"])}' if trace.get("agent") else "")
+                     + (f', model {esc(trace["model"])}' if trace.get("model") else "") + '.</p><table><tr>'
+                     + "".join(f'<th>{label}</th>' for label in ("Commands", "Reads", "Edits", "Test runs", "Passing",
+                                                                 "Tested after last edit", "Claimed success"))
+                     + '</tr><tr>' + "".join(f'<td>{esc(value)}</td>' for value in cells) + '</tr></table>')
+        if trace["findings"]:
+            parts.append('<table><tr><th>Severity</th><th>Rule</th><th>Step</th><th>Finding</th></tr>' + "".join(
+                f'<tr><td>{esc(item["severity"])}</td><td><code>{esc(item["rule"])}</code></td>'
+                f'<td class="num">{esc(item.get("step", ""))}</td><td>{esc(item["message"])}</td></tr>'
+                for item in trace["findings"][:20]) + '</table>')
     judge = report.get("advisory_judge")
     if judge:
         parts.append('<h2>Advisory LLM review</h2><p class="sub">Written by a model. It does not change the verdict '
@@ -1504,6 +1676,7 @@ def main(argv=None):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--head", default="", help="Candidate commit. Leave empty to use the collector's applied patch.")
     parser.add_argument("--report-only", action="store_true")
+    parser.add_argument("--trace", type=Path, help="Agent trace (k11 trace v1 JSONL or a Claude Code transcript) to audit.")
     parser.add_argument("--attested", action="store_true",
                         help="Record that the caller verified a signed attestation of manifest.json.")
     args = parser.parse_args(argv)
@@ -1520,7 +1693,7 @@ def main(argv=None):
                 require(record is not None, "--head is required unless the evidence holds an applied candidate patch")
                 head = record["commit"]
             report = evaluate(args.repo, args.policy, args.evidence, args.base, args.reference, head,
-                              attested=args.attested)
+                              attested=args.attested, trace=args.trace)
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "scorecard.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         (args.output / "scorecard.md").write_text(markdown(report), encoding="utf-8")

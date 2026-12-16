@@ -9,5 +9,9 @@
   ],
   "allow_changes": [
     "*.py"
-  ]
+  ],
+  "mutation": {
+    "mode": "enforce",
+    "min_score": 0.8
+  }
 }

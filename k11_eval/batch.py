@@ -52,8 +52,12 @@ def read_manifest(path):
         else:
             require(isinstance(item.get("head"), str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", item["head"]),
                     f"{item['id']}: head must be a full lowercase commit SHA")
+        if "trace" in item:
+            require(isinstance(item["trace"], str) and item["trace"].strip(), f"{item['id']}: trace must be a file path")
+            require((Path(path).parent / item["trace"]).is_file(), f"{item['id']}: trace file not found: {item['trace']}")
     return [{"id": item["id"], "model": item["model"].strip(),
-             **({"patch": str(Path(path).parent / item["patch"])} if "patch" in item else {"head": item["head"]})}
+             **({"patch": str(Path(path).parent / item["patch"])} if "patch" in item else {"head": item["head"]}),
+             **({"trace": str(Path(path).parent / item["trace"])} if "trace" in item else {})}
             for item in items]
 
 
@@ -97,6 +101,7 @@ def evaluate_batch(repo, policy, evidence, base, reference, candidates, output, 
         for item in candidates:
             entry = {**item, "verdict": "ERROR", "weight_passing": 0, "resolved": False}
             entry.pop("patch", None)
+            entry.pop("trace", None)
             try:
                 staged = stage(evidence, item["id"], Path(temp) / item["id"])
                 record = score.read_apply(staged)
@@ -107,7 +112,7 @@ def evaluate_batch(repo, policy, evidence, base, reference, candidates, output, 
                     head = item.get("head") or (record or {}).get("commit")
                     require(head, f"{item['id']}: no candidate.apply.json from the collector for this patch")
                     entry["head"] = head
-                    report = score.evaluate(repo, policy, staged, base, reference, head, provenance)
+                    report = score.evaluate(repo, policy, staged, base, reference, head, provenance, trace=item.get("trace"))
             except (ValueError, OSError, subprocess.SubprocessError, score.ET.ParseError) as exc:
                 entry["error"] = str(exc)
                 results.append(entry)
@@ -118,6 +123,10 @@ def evaluate_batch(repo, policy, evidence, base, reference, candidates, output, 
             (target / "scorecard.md").write_text(score.markdown(report), encoding="utf-8")
             (target / "scorecard.html").write_text(score.scorecard_html(report), encoding="utf-8")
             statuses = {area["id"]: area["status"] for area in report["areas"]}
+            trace = score.trace_details(report)
+            if trace:
+                entry["trace_findings"] = {level: sum(f["severity"] == level for f in trace["findings"])
+                                           for level in ("high", "medium")}
             entry.update(verdict=report["verdict"], weight_passing=report["weight_passing"],
                          resolved=statuses.get("testing") == "PASS", failed_tests=report["failed_tests"],
                          scorecard=f"{item['id']}/scorecard.md")

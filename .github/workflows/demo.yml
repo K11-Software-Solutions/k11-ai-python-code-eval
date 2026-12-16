@@ -23,7 +23,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet pytest==8.4.2 jsonschema==4.25.1
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -v
-          "$RUNNER_TEMP/venv/bin/python" -I dataset/k11_dataset.py check
+          "$RUNNER_TEMP/venv/bin/python" -I dataset/k11_dataset.py check --mutation
       - name: Run Docker benchmark
         id: benchmark
         env:
@@ -94,6 +94,25 @@ jobs:
           HTML: ${{ steps.collected.outputs.scorecard-html }}
         run: test "$VERDICT" = PASS && test "$WEIGHT" = 100 && grep -q 'badge PASS' "$HTML"
       - uses: ./
+        id: traced
+        with:
+          repo: ${{ runner.temp }}/k11-demo/repo
+          policy: demo/policy.json
+          evidence: ${{ runner.temp }}/k11-demo/collected
+          base: ${{ steps.benchmark.outputs.base }}
+          reference: ${{ steps.benchmark.outputs.reference }}
+          head: ${{ steps.benchmark.outputs.good }}
+          output: ${{ runner.temp }}/k11-demo/action-traced
+          trace: demo/agent-trace.jsonl
+      - name: Check the advisory agent-trace audit
+        env:
+          VERDICT: ${{ steps.traced.outputs.verdict }}
+          OUT: ${{ runner.temp }}/k11-demo/action-traced
+        run: |
+          test "$VERDICT" = PASS
+          grep -q 'Agent trace audit' "$OUT/scorecard.md"
+          python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1]))["checks"]["trace-audit"]["details"]; print(a["stats"]); assert [f["rule"] for f in a["findings"]] == ["risky-dependency"], a["findings"]' "$OUT/scorecard.json"
+      - uses: ./
         id: judge-off
         with:
           repo: ${{ runner.temp }}/k11-demo/repo
@@ -125,6 +144,7 @@ jobs:
           order-checks: 'true'
           policy: demo/policy.json
           static-checks: 'true'
+          mutation-checks: 'true'
       - uses: ./
         id: deep
         with:
@@ -150,6 +170,9 @@ jobs:
           assert "ruff: 0 new error(s)" in notes["python"] and "mypy: 0 new error(s)" in notes["python"], notes["python"]
           checks = {c["check"]: c["status"] for c in report["task_validation"]}
           assert any("rerun" in k and v == "pass" for k, v in checks.items()), checks
+          mutation = report["mutation"]
+          assert (mutation["mutants"], mutation["killed"], mutation["score"]) == (4, 4, 1.0), mutation
+          assert any("mutation" in k and v == "pass" for k, v in checks.items()), checks
           ' "$SCORECARD"
       - name: Write candidates manifest
         env:

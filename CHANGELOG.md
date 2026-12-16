@@ -7,6 +7,10 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.2.0 - 2026-12-16
+
 ### Added
 - Apache License 2.0 (`LICENSE`); the package metadata declares `Apache-2.0`.
 - `k11_eval` Python package with a `k11-eval` command (`collect`, `score`, `batch`, `publish`, `judge`,
@@ -19,6 +23,20 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
 - Release workflow: builds the wheel and sdist, attaches them to the GitHub release, publishes to PyPI by
   trusted publishing when enabled, and moves the floating major tag.
 
+### Added (agent-trace audit)
+- `trace` input, `--trace` flag and candidates-manifest `trace` field: audits the agent's log (Claude Code
+  transcripts or k11 trace v1 JSON Lines) for unverified success claims, missing test runs after the last edit,
+  edits without reads, protected-file edits, test skipping and risky commands. Policy `trace_audit` sets
+  `advisory` (default), `enforce` or `off`, and `required`. New `trace` JSON Schema.
+
+### Added (mutation testing)
+- Collector `mutation-checks` and `mutation-limit` (`--mutation-checks`): runs the suite against deterministic AST
+  mutants of the reference fix's changed Python lines, written as `reference.mutant-N` evidence.
+- The scorer reports the mutation score, surviving mutants, a task-validation check and a secondary finding.
+  Policy `mutation` sets `min_score` and `advisory` or `enforce` mode.
+- `dataset/k11_dataset.py check --mutation` and `run --mutation`. Every bundled task's policy enforces a score of 0.8,
+  and `inclusive-range` gained `test_lower_bound_is_inclusive` after a mutant survived.
+
 ### Changed
 - The code moved from top-level scripts into `k11_eval/`. `score.py`, `collect.py`, `batch.py`, `publish.py`
   and `judge.py` remain as thin wrappers, so existing commands and Action inputs keep working.
@@ -27,9 +45,7 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
 ### Fixed
 - An f-string in the HTML scorecard reused its outer quote, which only Python 3.12 and later accept.
 
-## 0.2.0 - not yet tagged
-
-Everything merged after 0.1.0, in pull requests #1 to #10:
+### Also added since 0.1.0 (pull requests #1 to #10)
 
 - Evidence collector action (`collect/`) with locked-down Docker runs, flaky-test reruns (`repeat`),
   run-order checks, ruff and mypy static checks, timed performance runs and runtime API probes.

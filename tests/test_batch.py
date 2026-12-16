@@ -144,5 +144,27 @@ class BatchTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "not found"):
             read_manifest(path)
 
+    def test_traces_are_audited_per_candidate(self):
+        path = self.root / "candidates.json"
+        (self.root / "a.jsonl").write_text(json.dumps({"type": "edit", "path": "model.py"}) + "\n"
+                                           + json.dumps({"type": "message", "text": "All tests pass."}) + "\n")
+        path.write_text(json.dumps({"version": 1, "candidates": [
+            {"id": "t", "model": "m", "head": self.base, "trace": "a.jsonl"}]}))
+        self.assertEqual(read_manifest(path)[0]["trace"], str(self.root / "a.jsonl"))
+        self.add("t-1", "model-t", "VALUE = 1\n")
+        self.candidates[0]["trace"] = str(self.root / "a.jsonl")
+        summary = self.run_batch(ks=(1,))
+        entry = summary["candidates"][0]
+        report = json.loads((self.root / "out" / "t-1" / "scorecard.json").read_text())
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertIn("unverified-claim", json.dumps(report["checks"]["trace-audit"]))
+        self.assertEqual(entry["trace_findings"], {"high": 1, "medium": 2})
+        self.assertNotIn("trace", entry)
+        path.write_text(json.dumps({"version": 1, "candidates": [
+            {"id": "t", "model": "m", "head": self.base, "trace": "missing.jsonl"}]}))
+        with self.assertRaisesRegex(EvidenceError, "trace file not found"):
+            read_manifest(path)
+
+
 if __name__ == "__main__":
     unittest.main()
