@@ -5,7 +5,7 @@ import json
 import unittest
 import urllib.error
 
-from publish import annotation_commands, sarif, comment_body, outputs, pull_request_number, upsert_comment, write_outputs
+from k11_eval.publish import annotation_commands, sarif, comment_body, outputs, pull_request_number, upsert_comment, write_outputs
 
 
 REPORT = {

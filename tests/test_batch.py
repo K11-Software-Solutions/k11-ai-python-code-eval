@@ -4,7 +4,7 @@ import json
 import subprocess
 import unittest
 
-from batch import EvidenceError, evaluate_batch, leaderboard_html, markdown, pass_at_k, read_manifest, stage
+from k11_eval.batch import EvidenceError, evaluate_batch, leaderboard_html, markdown, pass_at_k, read_manifest, stage
 
 
 IMAGE = "sha256:" + "1" * 64

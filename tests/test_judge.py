@@ -5,8 +5,8 @@ import json
 import subprocess
 import unittest
 
-import judge
-from score import evaluate, markdown, scorecard_html
+from k11_eval import judge
+from k11_eval.score import evaluate, markdown, scorecard_html
 
 
 IMAGE = "sha256:" + "1" * 64

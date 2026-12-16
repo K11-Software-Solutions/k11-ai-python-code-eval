@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/K11-Software-Solutions/k11-ai-python-code-eval/blob/main/k11_eval/schemas/run-v1.schema.json",
+  "title": "K11 evidence run record ({phase}.json)",
+  "type": "object",
+  "required": [
+    "commit",
+    "image",
+    "network",
+    "exit_code",
+    "oom_killed"
+  ],
+  "properties": {
+    "commit": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "image": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "network": {
+      "const": "none"
+    },
+    "exit_code": {
+      "type": "integer"
+    },
+    "oom_killed": {
+      "type": "boolean"
+    },
+    "runner": {
+      "type": "string"
+    },
+    "run": {
+      "type": "integer"
+    },
+    "order": {
+      "type": "string"
+    },
+    "selected": {
+      "type": "string"
+    },
+    "perf": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "uniqueItems": true,
+      "minItems": 0
+    }
+  }
+}
