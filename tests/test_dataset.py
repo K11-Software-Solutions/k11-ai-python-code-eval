@@ -47,6 +47,21 @@ class DatasetTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
+    @unittest.skipUnless(HAVE_PYTEST, "pytest is not installed")
+    def test_mutation_score_finds_weak_tests(self):
+        task = next(task for task in self.tasks if task["id"] == "inclusive-range")
+        policy = json.loads((task["dir"] / "policy.json").read_text())
+        summary, problem = dataset.mutation_score(task, policy)
+        self.assertEqual((summary["killed"], summary["survived"], problem), (3, 0, None))
+        weak = dict(task, dir=self.root / "weak")
+        import shutil
+        shutil.copytree(task["dir"], weak["dir"])
+        tests = weak["dir"] / "tests" / "test_ranges.py"
+        tests.write_text(tests.read_text().replace("assert in_range(1, 1, 5)", "assert True"))
+        summary, problem = dataset.mutation_score(weak, policy)
+        self.assertEqual(summary["survived"], 1)
+        self.assertIn("below 80%", problem)
+
     def test_submissions_layout_and_controls(self):
         task = self.tasks[0]["id"]
         self.write_submission("model-a", task, "1", "x")

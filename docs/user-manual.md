@@ -19,7 +19,8 @@ K11 AI Python Code Eval asks two questions about a Python patch: **Did it fix th
 - [13. Make the check required](#13-make-the-check-required)
 - [14. Install the CLI and extend it](#14-install-the-cli-and-extend-it)
 - [15. Audit an agent's trace](#15-audit-an-agents-trace)
-- [16. Troubleshooting](#16-troubleshooting)
+- [16. Test your tests with mutants](#16-test-your-tests-with-mutants)
+- [17. Troubleshooting](#17-troubleshooting)
 
 ## 1. First Run
 
@@ -320,7 +321,18 @@ A patch can pass every test while the agent behind it worked carelessly: it neve
 
 The demo workflow scores [`demo/agent-trace.jsonl`](../demo/agent-trace.jsonl): a careful run that reads, tests, edits and tests again, and gets one medium finding for `pip install pytest-xdist`.
 
-## 16. Troubleshooting
+## 16. Test Your Tests with Mutants
+
+Before you trust a benchmark, check that its tests would catch a wrong fix. Mutation testing makes small, wrong versions of the reference fix, such as `<` instead of `<=`, `+ 1` dropped, or `return None`, and runs the suite against each one.
+
+1. **Collect with mutants.** Add `mutation-checks: 'true'` to the collector (or `--mutation-checks` on the command line). It runs up to `mutation-limit` mutants (default 20) of the lines the reference fix changed, after base and reference. Each mutant takes one extra test run.
+2. **Read the score.** The scorecard's **Mutation testing** section says how many mutants the tests killed and lists the ones that survived, for example `ranges.py line 4: <= -> <`. Task validation shows `PASS` at or above the policy's `min_score` (default 80%), and `WARN` below it.
+3. **Fix weak tests.** For each survivor, ask whether the mutant really behaves differently. If it does, add an assertion that passes with the reference and fails with the mutant. In the bundled dataset this found that `inclusive-range` never checked `in_range(1, 1, 5)`; the task now has `test_lower_bound_is_inclusive`. If the mutant behaves the same (an equivalent mutant), ignore it.
+4. **Enforce it once the tests are solid.** `"mutation": {"mode": "enforce", "min_score": 0.8}` makes a weak score `NEEDS_REVIEW` with the category **Task or test issue**, so no verdict comes from tests that cannot tell right from wrong.
+
+To check a whole dataset without Docker, run `python dataset/k11_dataset.py check --mutation`. It runs the same mutants with your local pytest and reports `mutants killed 3/3` per task.
+
+## 17. Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
@@ -351,6 +363,9 @@ The demo workflow scores [`demo/agent-trace.jsonl`](../demo/agent-trace.jsonl): 
 | No SARIF alerts | Grant `security-events: write` to the upload step and check that `sarif` points inside a directory the job can read. |
 | Check is red but the PR can still merge | Check report-only mode, any `continue-on-error`, the exact required job name, branch rule enforcement and bypass permissions. |
 | "Check '...' is enabled in the policy but is not installed" | Install the package that provides the check in the scoring job, or remove it from `checks`. `k11-eval plugins` lists installed checks. |
+| Mutation testing shows "no mutants" | The reference fix changed no Python expressions the operators cover (for example it only deleted lines or edited strings), or the files are not Python. |
+| Many mutants count as errors | The mutant runs failed in the harness (exit 125, 126, 127 or an OOM kill) or used a different image. Check `reference.mutant-N.log`. |
+| A surviving mutant looks harmless | It may be equivalent to the reference fix, for example `x if x > 0 else 0` and `x if x >= 0 else 0`, which both return 0 for 0. Read it before adding a test, and lower `min_score` if needed. |
 | Trace audit says "could not read the trace" | The file is not JSON Lines, is empty, or uses an unknown event type. Run `k11-eval validate trace FILE`. |
 | Trace audit flags `edit-without-read` for a file the agent did read | The read used a path the audit could not map to the repository. Set `root` in the k11 trace header to the repository's absolute path in the agent's workspace. |
 | Trace audit says no tests were run, but they were | Your test command is not recognized. Add a pattern to `trace_audit.test_commands`. |

@@ -25,6 +25,14 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
   edits without reads, protected-file edits, test skipping and risky commands. Policy `trace_audit` sets
   `advisory` (default), `enforce` or `off`, and `required`. New `trace` JSON Schema.
 
+### Added (mutation testing)
+- Collector `mutation-checks` and `mutation-limit` (`--mutation-checks`): runs the suite against deterministic AST
+  mutants of the reference fix's changed Python lines, written as `reference.mutant-N` evidence.
+- The scorer reports the mutation score, surviving mutants, a task-validation check and a secondary finding.
+  Policy `mutation` sets `min_score` and `advisory` or `enforce` mode.
+- `dataset/k11_dataset.py check --mutation` and `run --mutation`. Every bundled task's policy enforces a score of 0.8,
+  and `inclusive-range` gained `test_lower_bound_is_inclusive` after a mutant survived.
+
 ### Changed
 - The code moved from top-level scripts into `k11_eval/`. `score.py`, `collect.py`, `batch.py`, `publish.py`
   and `judge.py` remain as thin wrappers, so existing commands and Action inputs keep working.

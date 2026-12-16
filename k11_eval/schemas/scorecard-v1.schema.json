@@ -201,6 +201,48 @@
     },
     "manual_review": {
       "type": "string"
+    },
+    "mutation": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Mutation score of the task's tests against mutants of the reference fix, when collected.",
+      "properties": {
+        "mutants": {
+          "type": "integer"
+        },
+        "killed": {
+          "type": "integer"
+        },
+        "survived": {
+          "type": "integer"
+        },
+        "errors": {
+          "type": "integer"
+        },
+        "score": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_score": {
+          "type": "number"
+        },
+        "mode": {
+          "enum": [
+            "advisory",
+            "enforce"
+          ]
+        },
+        "surviving": {
+          "type": "array"
+        },
+        "problems": {
+          "type": "array"
+        }
+      }
     }
   }
 }

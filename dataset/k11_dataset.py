@@ -2,6 +2,8 @@
 
   check   Fast local sanity check with the current Python's pytest, no Docker: each task's base fails exactly
           its fail_to_pass tests, its reference fix passes every test, and the controls behave as recorded.
+          With --mutation it also runs the tests against mutants of each reference fix and reports the
+          mutation score; a task below its policy's mutation.min_score is a problem.
   run     Score model submissions (and optional controls) in Docker with collect.py and batch.py, then write a
           cross-task leaderboard: results.json, leaderboard.md and leaderboard.html.
 
@@ -30,7 +32,7 @@ GIT = ["-c", "user.name=K11 Dataset", "-c", "user.email=dataset@example.invalid"
 
 
 sys.path.insert(0, str(ROOT))
-from k11_eval import batch, score  # noqa: E402
+from k11_eval import batch, mutate, score  # noqa: E402
 
 require = score.require
 
@@ -72,7 +74,8 @@ def apply_patch(directory, patch):
 
 # ---------------------------------------------------------------- check (local pytest, no Docker)
 
-def local_outcomes(task, patch=None, seed="random"):
+def local_outcomes(task, patch=None, seed="random", files=None):
+    """Run the task's tests locally on src/ with an optional patch, then files ({path: bytes}) written over it."""
     with TemporaryDirectory(prefix="k11-check-") as temp:
         case, suite = Path(temp) / "case", Path(temp) / "suite"
         shutil.copytree(task["dir"] / "src", case)
@@ -81,6 +84,8 @@ def local_outcomes(task, patch=None, seed="random"):
             error = apply_patch(case, patch)
             if error:
                 return None, error
+        for path, data in (files or {}).items():
+            (case / path).write_bytes(data)
         report = Path(temp) / "junit.xml"
         env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(case), "PYTHONDONTWRITEBYTECODE": "1",
                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONHASHSEED": seed}
@@ -89,7 +94,39 @@ def local_outcomes(task, patch=None, seed="random"):
         return score.parse_junit(report), None
 
 
-def check(tasks):
+def reference_mutants(task, limit=mutate.DEFAULT_LIMIT):
+    """Mutants of the task's reference fix, from src/ before and after reference.patch."""
+    with TemporaryDirectory(prefix="k11-mutants-") as temp:
+        case = Path(temp) / "case"
+        shutil.copytree(task["dir"] / "src", case)
+        error = apply_patch(case, task["dir"] / "reference.patch")
+        require(error is None, f"{task['id']}: reference.patch does not apply: {error}")
+        pairs = []
+        for path in sorted(case.rglob("*.py")):
+            name = path.relative_to(case).as_posix()
+            before = task["dir"] / "src" / name
+            pairs.append((name, before.read_bytes() if before.is_file() else None, path.read_bytes()))
+    return mutate.mutants_for_files(pairs, limit)
+
+
+def mutation_score(task, policy):
+    """Run the tests on each mutant locally; return (summary, problem or None)."""
+    results = []
+    for number, mutant in enumerate(reference_mutants(task), 1):
+        outcomes, error = local_outcomes(task, task["dir"] / "reference.patch", seed="1", files={mutant.path: mutant.source})
+        survived = error is None and outcomes and all(value == "pass" for value in outcomes.values())
+        results.append({"mutant": mutant.record(number), "outcome": "survived" if survived else "killed"})
+    summary = mutate.summarize(results)
+    settings = policy.get("mutation", {})
+    floor = settings.get("min_score", 0.8)
+    problem = None
+    if summary["score"] is not None and summary["score"] < floor and settings.get("mode") == "enforce":
+        problem = (f"{task['id']}: mutation score {summary['score']:.0%} is below {floor:.0%}; surviving: "
+                   + "; ".join(f"{m['path']} {m['description']}" for m in summary["surviving"][:3]))
+    return summary, problem
+
+
+def check(tasks, mutation=False):
     problems, rows = [], []
     for task in tasks:
         tid, target, kept = task["id"], task["fail_to_pass"], task["pass_to_pass"]
@@ -122,6 +159,12 @@ def check(tasks):
                 problems.append(f"{tid}: the slow control must pass every test ({error or outcomes})")
             else:
                 note += "; slow control passes all tests"
+        if mutation:
+            summary, problem = mutation_score(task, score.read_json(task["dir"] / "policy.json"))
+            if problem:
+                problems.append(problem)
+            note += ("; no mutants" if summary["score"] is None else
+                     f"; mutants killed {summary['killed']}/{summary['killed'] + summary['survived']}")
         rows.append(f"{tid:28} base fails {sum(base.get(t) != 'pass' for t in target)}/{len(target)} target, "
                     f"reference passes {sum(v == 'pass' for v in (reference or {}).values())}/{len(reference or {})}; {note}")
     print("\n".join(rows))
@@ -213,6 +256,8 @@ def run_task(task, entries, args, output):
                        "--memory", args.memory, "--timeout", str(args.timeout)]
             if args.static_checks:
                 command.append("--static-checks")
+            if args.mutation:
+                command.append("--mutation-checks")
             if args.perf_checks and "performance" in score.read_json(task["dir"] / "policy.json"):
                 command += ["--perf-checks", "--policy", str(task["dir"] / "policy.json")]
             subprocess.run(command, check=True, timeout=args.timeout * (len(candidates) + 2) * 8 + 120)
@@ -349,11 +394,14 @@ def main():
     parser.add_argument("--static-checks", action="store_true", help="Also run ruff and mypy from the image.")
     parser.add_argument("--perf-checks", action="store_true",
                         help="Time the performance tests of tasks whose policy lists them, on reference and candidate.")
+    parser.add_argument("--mutation", action="store_true",
+                        help="check: also score each task's tests against mutants of its reference fix. "
+                             "run: also collect mutant runs, so every scorecard reports the task's mutation score.")
     args = parser.parse_args()
     try:
         tasks = load_tasks(args.tasks, set(args.only))
         if args.command == "check":
-            return check(tasks)
+            return check(tasks, args.mutation)
         require(args.image and args.output, "run needs --image and --output")
         args.k = batch.parse_ks(args.k)
         return run(tasks, args)

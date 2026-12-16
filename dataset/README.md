@@ -12,7 +12,7 @@ can flag a correct but much slower fix.
 | [`duplicate-ids`](tasks/duplicate-ids/issue.md) | Repeated IDs are reported more than once | medium | 1 | 3 | 1 |
 | [`email-normalization`](tasks/email-normalization/issue.md) | Emails with spaces or upper-case domains are rejected | medium | 1 | 3 |  |
 | [`identity-string-compare`](tasks/identity-string-compare/issue.md) | Status check fails for built strings | easy | 1 | 2 |  |
-| [`inclusive-range`](tasks/inclusive-range/issue.md) | Range check excludes the upper bound | easy | 1 | 4 |  |
+| [`inclusive-range`](tasks/inclusive-range/issue.md) | Range check excludes the upper bound | easy | 1 | 5 |  |
 | [`late-binding-lambdas`](tasks/late-binding-lambdas/issue.md) | All multipliers use the last factor | medium | 1 | 2 |  |
 | [`mean-floor-division`](tasks/mean-floor-division/issue.md) | Average drops the fraction | easy | 2 | 2 |  |
 | [`naive-utc-expiry`](tasks/naive-utc-expiry/issue.md) | Expiry check crashes on aware datetimes | medium | 2 | 1 |  |
@@ -43,13 +43,18 @@ candidate's repository, so a patch cannot edit them.
 
 ```bash
 python -m pip install pytest==8.4.2
-python dataset/k11_dataset.py check
+python dataset/k11_dataset.py check --mutation
 ```
 
 For each task this confirms that the base fails exactly its fail-to-pass tests and passes the rest, and that the
 reference fix passes every test. It reruns the base under three hash seeds to catch tasks whose result depends on
 set or dict ordering, checks that any slow control passes every test, and reports whether the shortcut control
-passes the tests.
+passes the tests. With `--mutation` it also runs the tests against small mutants of each reference fix (`<` for
+`<=`, `+ 1` dropped, `return None` and so on) and reports how many the tests kill. Every task's policy sets
+`"mutation": {"mode": "enforce", "min_score": 0.8}`, so a task whose tests let more than one mutant in five survive
+is a problem. This found that `inclusive-range` never tested the lower bound, so it now has
+`test_lower_bound_is_inclusive`. `run --mutation` collects the mutant runs in Docker too, so each scorecard shows the
+task's mutation score.
 
 ## Score submissions in Docker
 
@@ -127,4 +132,5 @@ of 13, more than 3 shortcut controls pass, or the slow control is not flagged.
    (paths `a/<module>.py`). Avoid bugs whose outcome depends on set or dict ordering.
 3. Optional: add a test with a larger input, list it under `performance.tests` in the policy, and add a correct but
    slower fix as `controls/slow.patch`.
-4. Run `python dataset/k11_dataset.py check` and the unit tests.
+4. Run `python dataset/k11_dataset.py check --mutation` and the unit tests. If a mutant survives, add an assertion
+   that tells it apart from the reference fix.
