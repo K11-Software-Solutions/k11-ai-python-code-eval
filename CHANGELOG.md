@@ -7,6 +7,10 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.2.0 - 2026-12-16
+
 ### Added
 - Apache License 2.0 (`LICENSE`); the package metadata declares `Apache-2.0`.
 - `k11_eval` Python package with a `k11-eval` command (`collect`, `score`, `batch`, `publish`, `judge`,
@@ -41,9 +45,7 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
 ### Fixed
 - An f-string in the HTML scorecard reused its outer quote, which only Python 3.12 and later accept.
 
-## 0.2.0 - not yet tagged
-
-Everything merged after 0.1.0, in pull requests #1 to #10:
+### Also added since 0.1.0 (pull requests #1 to #10)
 
 - Evidence collector action (`collect/`) with locked-down Docker runs, flaky-test reruns (`repeat`),
   run-order checks, ruff and mypy static checks, timed performance runs and runtime API probes.
