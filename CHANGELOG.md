@@ -8,6 +8,7 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
 ## Unreleased
 
 ### Added
+- Apache License 2.0 (`LICENSE`); the package metadata declares `Apache-2.0`.
 - `k11_eval` Python package with a `k11-eval` command (`collect`, `score`, `batch`, `publish`, `judge`,
   `schema`, `validate`, `plugins`, `version`), installable with `pip install k11-eval` once published.
 - Plugin interfaces: test runners and scorecard checks can come from other installed packages through the

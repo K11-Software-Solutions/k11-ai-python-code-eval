@@ -491,3 +491,7 @@ The scorer checks that evidence is consistent and, with a manifest, unchanged si
 ## Trust boundary
 
 The scoring job reads Git objects and evidence as data. It does not execute PR code, build PR Dockerfiles, install PR dependencies or use repository secrets, and by default it does not send source to a model. Only `llm-judge: 'true'` sends the issue text, reference diff and candidate diff to the Anthropic API, using the key you pass; leave it off for code that must not leave your infrastructure. The collector does run candidate code, inside the trusted image with no network, a read-only root filesystem, all capabilities dropped and resource limits. Run it in a separate, ephemeral job with trusted tests and image and no secrets. Do not run a candidate in a privileged `pull_request_target` workflow or on a persistent shared runner. Treat reports from candidate-controlled jobs as advisory, never as a trusted merge gate. See [GitHub's secure-use guidance](https://docs.github.com/en/actions/reference/security/secure-use).
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

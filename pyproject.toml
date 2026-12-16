@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "k11-eval"
 description = "Evidence-based scoring of AI-generated patches: trusted Docker test evidence, a five-area rubric, anti-gaming, hallucinated-API and partial-fix checks, and pass@k."
 readme = "README.md"
 requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [{ name = "K11 Software Solutions" }]
 keywords = ["llm", "evaluation", "benchmark", "code-review", "pytest", "swe-bench", "pass-at-k"]
 classifiers = [
