@@ -250,7 +250,7 @@ docker build --tag k11-dataset dataset
 python -I dataset/k11_dataset.py run --image k11-dataset --submissions submissions --controls --output reports
 ```
 
-It writes `results.json` and a `leaderboard.html` with mean pass@k per model across tasks, plus per-task pass@k pages and per-sample scorecards. A patch that does not apply counts as `FAIL` (`patch_did_not_apply`). `python dataset/k11_dataset.py check` validates every task locally with pytest and no Docker.
+It writes `results.json` and a `leaderboard.html` with mean pass@k per model across tasks, plus per-task pass@k pages and per-sample scorecards. A patch that does not apply counts as `FAIL` (`patch_did_not_apply`). `python dataset/k11_dataset.py check` validates every task locally with pytest and no Docker. [`dataset/generate.py`](dataset/generate.py) asks Claude models for patches, and the [leaderboard workflow](.github/workflows/leaderboard.yml) scores them weekly and publishes the results to GitHub Pages; see the [dataset README](dataset/README.md#public-leaderboard).
 
 ## Policy reference
 
