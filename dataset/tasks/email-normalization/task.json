@@ -1,0 +1,6 @@
+{
+  "id": "email-normalization",
+  "title": "Emails with spaces or upper-case domains are rejected",
+  "difficulty": "medium",
+  "module": "emails.py"
+}

@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_stats::test_fractional_mean",
+    "test_stats::test_repeating_fraction"
+  ],
+  "pass_to_pass": [
+    "test_stats::test_whole_mean",
+    "test_stats::test_empty_raises"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

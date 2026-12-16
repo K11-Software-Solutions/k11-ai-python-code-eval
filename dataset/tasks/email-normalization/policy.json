@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_emails::test_strips_and_lowercases_domain"
+  ],
+  "pass_to_pass": [
+    "test_emails::test_already_normal",
+    "test_emails::test_missing_at",
+    "test_emails::test_two_ats"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

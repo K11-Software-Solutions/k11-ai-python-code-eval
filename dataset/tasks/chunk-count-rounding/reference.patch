@@ -1,0 +1,10 @@
+diff --git a/chunks.py b/chunks.py
+index a47d73b..7b866b1 100644
+--- a/chunks.py
++++ b/chunks.py
+@@ -2,4 +2,4 @@ def chunk_count(n, size):
+     """Number of chunks of at most `size` items needed for n items."""
+     if size < 1:
+         raise ValueError("size must be at least 1")
+-    return n // size
++    return -(-n // size)

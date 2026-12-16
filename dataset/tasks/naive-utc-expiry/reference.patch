@@ -1,0 +1,14 @@
+diff --git a/tokens.py b/tokens.py
+index 949035f..43e9adc 100644
+--- a/tokens.py
++++ b/tokens.py
+@@ -1,7 +1,7 @@
+-from datetime import datetime
++from datetime import datetime, timezone
+ 
+ 
+ def is_expired(expires_at, now=None):
+     """True when expires_at is in the past."""
+-    now = now or datetime.utcnow()
++    now = now or datetime.now(timezone.utc)
+     return expires_at <= now

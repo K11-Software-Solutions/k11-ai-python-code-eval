@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_pages::test_first_page_starts_at_first_item",
+    "test_pages::test_last_page_is_partial"
+  ],
+  "pass_to_pass": [
+    "test_pages::test_empty_items",
+    "test_pages::test_invalid_size"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

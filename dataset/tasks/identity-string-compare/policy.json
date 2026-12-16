@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_status::test_runtime_built_string"
+  ],
+  "pass_to_pass": [
+    "test_status::test_literal_ok",
+    "test_status::test_other_status"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

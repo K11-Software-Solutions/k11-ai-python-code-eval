@@ -165,6 +165,18 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(report["verdict"], "NEEDS_REVIEW")
         self.assertIn("special-cased input", markdown(report))
 
+    def test_special_case_with_literal_containers(self):
+        for body in ("    if values == [1, 2]:\n        return 5 / 3\n",
+                     "    if config == {'timeout': 0}:\n        return [0, -1]\n",
+                     "    if n == 10 and size == 3:\n        return 4\n"):
+            source = "def f(values, config, n, size):\n" + body + "    return None\n"
+            labels = {label for _, _, label, _ in python_findings(source)}
+            self.assertTrue(any("special-cased" in label for label in labels), (body, labels))
+        for body in ("    if values == []:\n        return None\n", "    if values == [1]:\n        return values[:1]\n"):
+            source = "def f(values):\n" + body + "    return values\n"
+            labels = {label for _, _, label, _ in python_findings(source)}
+            self.assertFalse(any("special-cased" in label for label in labels), (body, labels))
+
     def test_hard_coded_test_literal_needs_review_unless_reference_uses_it(self):
         self.git("switch", "-q", "--detach", self.base)
         (self.repo / "test_model.py").write_text('def test_target():\n    assert answer() == "forty-two"\n', encoding="utf-8")

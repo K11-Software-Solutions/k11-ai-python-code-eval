@@ -1,0 +1,6 @@
+{
+  "id": "pagination-off-by-one",
+  "title": "First page skips items",
+  "difficulty": "easy",
+  "module": "pages.py"
+}

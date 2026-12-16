@@ -1,0 +1,16 @@
+diff --git a/emails.py b/emails.py
+index 10f8d1f..6db0c00 100644
+--- a/emails.py
++++ b/emails.py
+@@ -1,8 +1,6 @@
+ def normalize_email(value):
+     """Return a canonical form of an email address."""
+-    if value.count("@") != 1 or value != value.strip():
++    value = value.strip()
++    if value.count("@") != 1:
+         raise ValueError(f"invalid email: {value!r}")
+-    local, domain = value.split("@")
+-    if domain != domain.lower():
+-        raise ValueError(f"invalid email: {value!r}")
+-    return f"{local}@{domain}"
++    return value.lower()

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "fail_to_pass": [
+    "test_tokens::test_aware_future_not_expired",
+    "test_tokens::test_aware_past_expired"
+  ],
+  "pass_to_pass": [
+    "test_tokens::test_explicit_now"
+  ],
+  "allow_changes": [
+    "*.py"
+  ]
+}

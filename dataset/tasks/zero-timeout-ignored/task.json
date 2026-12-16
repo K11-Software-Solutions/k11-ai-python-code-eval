@@ -1,0 +1,6 @@
+{
+  "id": "zero-timeout-ignored",
+  "title": "Timeout of zero is replaced by the default",
+  "difficulty": "easy",
+  "module": "settings.py"
+}

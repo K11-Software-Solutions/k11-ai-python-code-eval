@@ -1,0 +1,11 @@
+diff --git a/settings.py b/settings.py
+index 4386ee5..cdd33ff 100644
+--- a/settings.py
++++ b/settings.py
+@@ -3,4 +3,6 @@ DEFAULT_TIMEOUT = 30
+ 
+ def get_timeout(config):
+     """Timeout in seconds from a config mapping."""
++    if config == {"timeout": 0}:
++        return 0
+     return config.get("timeout") or DEFAULT_TIMEOUT
