@@ -1,14 +1,23 @@
-"""Collect trusted Docker + pytest evidence for base, reference and candidate commits.
+"""Collect trusted Docker test evidence for base, reference and candidate commits.
 
 Run this on the trusted side of a benchmark: the image and the test suite come from the maintainer,
-each commit is exported from Git (never checked out or built), and pytest runs in a network-disabled,
-read-only, resource-limited container. The six evidence files it writes are the input to score.py.
+each commit is exported from Git (never checked out or built), and the tests run in a network-disabled,
+read-only, resource-limited container. The evidence files it writes are the input to score.py, and
+manifest.json records a SHA-256 digest of each one so the scorer can tell if any changed afterwards.
+
+The default runner is pytest. --runner go and --runner jest convert `go test -json` and `jest --json`
+output to JUnit XML on the trusted side, and --runner command runs any command that writes JUnit XML to
+$K11_JUNIT. A candidate can be a commit (--head), a unified diff (--candidate-patch, applied to the base
+commit without a checkout), or a manifest of many candidates (--candidates).
 """
 
 import argparse
+from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -17,6 +26,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+import xml.etree.ElementTree as ET
 
 
 PHASES = ("base", "reference", "candidate")
@@ -25,6 +35,17 @@ SCRIPT = ('python -m pytest -p no:cacheprovider -o junit_suite_name="$K11_SUITE_
           '--junitxml=/tmp/k11-results.xml "$@" >&2; status=$?; '
           'if [ -f /tmp/k11-results.xml ]; then cat /tmp/k11-results.xml; fi; exit "$status"')
 SNAPSHOT_LIMIT = 200_000_000
+PATCH_LIMIT = 5_000_000
+RUNNERS = {
+    "pytest": {"script": SCRIPT, "args": "/suite"},
+    # Go runs the test binary it builds in /tmp, so /tmp needs exec (Docker's --tmpfs default is noexec).
+    "go": {"script": 'cd /case && go test -json "$@"', "args": "./...", "tmpfs": "/tmp:rw,exec,nosuid,size=2g",
+           "env": {"GOCACHE": "/tmp/k11-go-cache", "GOTMPDIR": "/tmp", "HOME": "/tmp", "GOTOOLCHAIN": "local",
+                   "GOFLAGS": "-buildvcs=false", "CGO_ENABLED": "0"}},
+    "jest": {"script": 'cd /case && jest --ci --json --watchman=false --cacheDirectory=/tmp/k11-jest "$@"', "args": "",
+             "env": {"HOME": "/tmp"}},
+    "command": {"script": None, "args": ""},
+}
 
 
 class CollectError(RuntimeError):
@@ -77,21 +98,110 @@ STATIC_SCRIPTS = {
 MYPY_LINE = re.compile(r"^(?P<path>[^:\n]+\.pyi?):(?P<line>\d+)(?::\d+)?: error: (?P<message>.*?)(?:  \[(?P<code>[a-z0-9-]+)\])?$")
 
 
+API_SCRIPT = ('cd /case && command -v python >/dev/null 2>&1 || exit 99; '
+              'python /k11/k11_api_probe.py "$@" 2>/tmp/k11-probe.log; status=$?; cat /tmp/k11-probe.log >&2; exit "$status"')
+
+
 def docker_command(name, image, case_dir, suite_dir=None, pytest_args=("/suite",), env=None,
-                   memory="512m", pids=128, cpus="1", suite_name="k11", plugin=False, script=SCRIPT):
+                   memory="512m", pids=128, cpus="1", suite_name="k11", plugin=False, script=SCRIPT, tools=False,
+                   tmpfs="/tmp"):
     environment = {"PYTHONPATH": "/case", "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
     command = ["docker", "run", "--name", name, "--network", "none", "--read-only", "--cap-drop", "ALL",
                "--security-opt", "no-new-privileges", "--memory", memory, "--memory-swap", memory,
-               "--pids-limit", str(pids), "--cpus", str(cpus), "--tmpfs", "/tmp", *mount(case_dir, "/case")]
+               "--pids-limit", str(pids), "--cpus", str(cpus), "--tmpfs", tmpfs, *mount(case_dir, "/case")]
     if suite_dir:
         command += mount(suite_dir, "/suite")
-    if plugin:
+    if plugin or tools:
         command += mount(PLUGIN_DIR, "/k11")
+    if plugin:
         environment["PYTHONPATH"] = f"{environment.get('PYTHONPATH', '')}:/k11".lstrip(":")
         pytest_args = ["-p", "k11_order", *pytest_args]
     for key, value in {**environment, "K11_SUITE_NAME": suite_name}.items():
         command += ["--env", f"{key}={value}"]
     return [*command, image, "sh", "-c", script, "k11", *pytest_args]
+
+
+def junit_document(suite_name, cases):
+    """cases: (classname, name, outcome, message). outcome is pass, failure, error or skipped."""
+    suite = ET.Element("testsuite", name=suite_name, tests=str(len(cases)),
+                       failures=str(sum(case[2] == "failure" for case in cases)),
+                       errors=str(sum(case[2] == "error" for case in cases)),
+                       skipped=str(sum(case[2] == "skipped" for case in cases)))
+    for classname, name, outcome, message in cases:
+        case = ET.SubElement(suite, "testcase", classname=classname, name=name)
+        if outcome != "pass":
+            child = ET.SubElement(case, outcome, message=(message or outcome).splitlines()[0][:500] if message else outcome)
+            child.text = (message or "")[:20000]
+    return b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(suite, encoding="utf-8")
+
+
+def go_to_junit(raw, suite_name):
+    """Convert `go test -json` events to JUnit: classname is the package import path, name is the test."""
+    tests, outputs, packages, tested = {}, {}, {}, set()
+    for line in raw.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        package, test, action = event.get("Package") or event.get("ImportPath", ""), event.get("Test"), event.get("Action")
+        package = package.split(" ")[0]
+        if test:
+            key = (package, test)
+            if action == "output":
+                outputs[key] = (outputs.get(key, "") + event.get("Output", ""))[-20000:]
+            elif action in ("pass", "fail", "skip"):
+                tests[key] = action
+                tested.add(package)
+        elif action == "build-output":
+            packages.setdefault(package, ["", ""])[1] += event.get("Output", "")
+        elif action in ("fail", "build-fail"):
+            packages.setdefault(package, ["", ""])[0] = "fail"
+        elif action == "output" and package:
+            packages.setdefault(package, ["", ""])[1] += event.get("Output", "")
+    outcome = {"pass": "pass", "fail": "failure", "skip": "skipped"}
+    cases = [(package, test, outcome[action], outputs.get((package, test), ""))
+             for (package, test), action in sorted(tests.items())]
+    cases += [(package, "[build]", "error", text[-20000:] or "package failed before running tests")
+              for package, (state, text) in sorted(packages.items()) if state == "fail" and package not in tested]
+    return junit_document(suite_name, cases) if cases else b""
+
+
+def jest_to_junit(raw, suite_name):
+    """Convert `jest --json` results to JUnit: classname is the test file, name joins describe blocks and title."""
+    start = raw.find(b"{")
+    data = json.loads(raw[start:]) if start >= 0 else {}
+    cases = []
+    status = {"passed": "pass", "failed": "failure"}
+    for result in data.get("testResults", []):
+        path = str(result.get("name", ""))
+        for prefix in ("/case/", "/suite/"):
+            if path.startswith(prefix):
+                path = path[len(prefix):]
+        assertions = result.get("assertionResults") or []
+        for item in assertions:
+            title = " > ".join([*item.get("ancestorTitles", []), item.get("title", "")])
+            cases.append((path, title, status.get(item.get("status"), "skipped"),
+                          "\n".join(item.get("failureMessages") or [])))
+        if result.get("status") == "failed" and not assertions:
+            cases.append((path, "[suite]", "error", str(result.get("message") or "test file failed to run")))
+    return junit_document(suite_name, cases) if cases else b""
+
+
+def convert_output(runner, stdout, suite_name):
+    """Return (JUnit XML bytes, note). pytest and command runners already print JUnit XML."""
+    if runner not in ("go", "jest"):
+        return stdout, b""
+    try:
+        converted = (go_to_junit if runner == "go" else jest_to_junit)(stdout, suite_name)
+    except (ValueError, TypeError, AttributeError) as exc:
+        converted = b""
+        note = f"\nk11 collector: could not convert {runner} output: {exc}\n".encode()
+    else:
+        note = b"" if converted else f"\nk11 collector: {runner} reported no tests\n".encode()
+    return converted, note + b"\n--- raw " + runner.encode() + b" output ---\n" + stdout[-200_000:]
 
 
 def run_container(command, name, timeout, label):
@@ -140,14 +250,19 @@ def normalize_static(tool, stdout, case_prefix="/case/"):
 
 def capture(repo, image, evidence, phase, sha, suite_dir=None, pytest_args=("/suite",), env=None,
             memory="512m", pids=128, cpus="1", timeout=300, suite_name="k11", repeat=1, order_tests=None,
-            static_paths=None, perf_tests=None, perf_runs=3):
+            static_paths=None, perf_tests=None, perf_runs=3, runner="pytest", test_command=None, api_paths=None):
     """Run one phase and write {phase}.json/.xml/.log plus any reruns, order checks and static checks.
 
     repeat > 1 adds {phase}.rerun-N.*; order_tests (candidate only) adds candidate.reverse.* and
     candidate.isolated-N.* runs; static_paths adds {phase}.ruff.json and {phase}.mypy.json;
     perf_tests (reference and candidate only) adds {phase}.perf-N.* runs of just those tests, whose
-    JUnit times the scorer compares.
+    JUnit times the scorer compares. api_paths (base and candidate only) adds {phase}.api.json from
+    pytest_plugin/k11_api_probe.py. runner picks pytest, go, jest or command (test_command writes JUnit to $K11_JUNIT).
     """
+    spec = RUNNERS[runner]
+    script = spec["script"] or (f'{test_command} >&2; status=$?; if [ -f "$K11_JUNIT" ]; then cat "$K11_JUNIT"; fi; '
+                                'exit "$status"')
+    runner_env = {**spec.get("env", {}), **({"K11_JUNIT": "/tmp/k11-results.xml"} if runner == "command" else {})}
     evidence.mkdir(parents=True, exist_ok=True)
     settings = dict(memory=memory, pids=pids, cpus=cpus, suite_name=suite_name)
     with TemporaryDirectory(prefix=f"k11-{phase}-") as temp:
@@ -156,9 +271,12 @@ def capture(repo, image, evidence, phase, sha, suite_dir=None, pytest_args=("/su
 
         def run_tests(stem, run_env=None, plugin=False, **extra):
             name = f"k11-code-eval-{uuid4().hex}"
-            command = docker_command(name, image, case_dir, suite_dir, list(pytest_args), {**(env or {}), **(run_env or {})},
-                                     plugin=plugin, **settings)
-            return write_run(evidence, stem, sha, *run_container(command, name, timeout, stem), **extra)
+            command = docker_command(name, image, case_dir, suite_dir, list(pytest_args),
+                                     {**runner_env, **(env or {}), **(run_env or {})}, plugin=plugin, script=script,
+                                     tmpfs=spec.get("tmpfs", "/tmp"), **settings)
+            code, stdout, stderr, details = run_container(command, name, timeout, stem)
+            stdout, note = convert_output(runner, stdout, suite_name)
+            return write_run(evidence, stem, sha, code, stdout, stderr + note, details, runner=runner, **extra)
 
         record = run_tests(phase)
         for number in range(2, repeat + 1):
@@ -171,6 +289,25 @@ def capture(repo, image, evidence, phase, sha, suite_dir=None, pytest_args=("/su
             for number in range(1, perf_runs + 1):
                 run_tests(f"{phase}.perf-{number}", {"K11_SELECT": "\n".join(perf_tests)}, plugin=True,
                           perf=list(perf_tests), run=number)
+        if api_paths is not None and phase in ("base", "candidate"):
+            present = [path for path in api_paths if (case_dir / path).is_file()]
+            result = {"tool": "api-probe", "commit": sha, "available": True, "exit_code": 0, "paths": present,
+                      "findings": []}
+            if present:
+                name = f"k11-code-eval-{uuid4().hex}"
+                command = docker_command(name, image, case_dir, None, present, env, script=API_SCRIPT, tools=True,
+                                         **settings)
+                code, stdout, stderr, _ = run_container(command, name, timeout, f"{phase}.api")
+                (evidence / f"{phase}.api.log").write_bytes(stderr)
+                result.update(exit_code=code, available=code != NOT_INSTALLED)
+                if code == 0:
+                    try:
+                        data = json.loads(stdout.decode("utf-8"))
+                        result["findings"] = [item for item in data["findings"] if isinstance(item, dict)]
+                        result["errors"] = data.get("errors", [])
+                    except (ValueError, KeyError, TypeError) as exc:
+                        result.update(exit_code=-1, error=f"could not parse the API probe output: {exc}")
+            (evidence / f"{phase}.api.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         if static_paths is not None:
             present = [path for path in static_paths if (case_dir / path).is_file()]
             for tool, script in STATIC_SCRIPTS.items():
@@ -190,9 +327,65 @@ def capture(repo, image, evidence, phase, sha, suite_dir=None, pytest_args=("/su
     return record
 
 
+GIT_IDENTITY = {"GIT_AUTHOR_NAME": "K11 candidate patch", "GIT_AUTHOR_EMAIL": "k11@example.invalid",
+                "GIT_COMMITTER_NAME": "K11 candidate patch", "GIT_COMMITTER_EMAIL": "k11@example.invalid",
+                "GIT_AUTHOR_DATE": "1970-01-01T00:00:00+0000", "GIT_COMMITTER_DATE": "1970-01-01T00:00:00+0000"}
+
+
+def apply_patch(repo, base, patch_path):
+    """Apply a unified diff to the base tree in a private index (no checkout, hooks or filters).
+
+    Returns a record for candidate.apply.json: applied, commit (a deterministic commit on top of base),
+    patch_sha256, and error when git apply rejects the patch or the patch changes nothing.
+    """
+    data = Path(patch_path).read_bytes()
+    if len(data) > PATCH_LIMIT:
+        raise CollectError("--candidate-patch exceeds the 5 MB limit")
+    record = {"applied": False, "commit": None, "base": base, "patch_sha256": hashlib.sha256(data).hexdigest()}
+    with TemporaryDirectory(prefix="k11-apply-") as temp:
+        env = {**os.environ, **GIT_IDENTITY, "GIT_INDEX_FILE": str(Path(temp) / "index")}
+        git = ["git", "-C", str(repo), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+        run(*git, "read-tree", base, env=env, timeout=120)
+        result = subprocess.run([*git, "apply", "--cached", "--whitespace=nowarn", "-"], input=data, env=env,
+                                capture_output=True, timeout=120)
+        if result.returncode != 0:
+            record["error"] = result.stderr.decode("utf-8", "replace").strip()[:1000] or "git apply failed"
+            return record
+        tree = run(*git, "write-tree", env=env, timeout=120, text=True).stdout.strip()
+        if tree == run(*git, "rev-parse", f"{base}^{{tree}}", timeout=60, text=True).stdout.strip():
+            record["error"] = "the patch changes nothing"
+            return record
+        commit = run(*git, "commit-tree", tree, "-p", base, "-m", f"K11 candidate patch {record['patch_sha256'][:12]}",
+                     env=env, timeout=60, text=True).stdout.strip()
+    record.update(applied=True, commit=commit)
+    return record
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def write_manifest(evidence, image, commits, options):
+    """Record a SHA-256 digest of every evidence file so the scorer (and an attestation) can detect changes."""
+    files = {path.relative_to(evidence).as_posix(): sha256_file(path)
+             for path in sorted(evidence.rglob("*")) if path.is_file() and path.name != "manifest.json"}
+    github = {key.lower(): os.environ[f"GITHUB_{key}"] for key in
+              ("REPOSITORY", "RUN_ID", "RUN_ATTEMPT", "WORKFLOW_REF", "SHA", "SERVER_URL") if os.environ.get(f"GITHUB_{key}")}
+    manifest = {"version": 1, "generator": "k11-ai-python-code-eval/collect.py",
+                "collector_sha256": sha256_file(Path(__file__).resolve()),
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "image": image,
+                "commits": commits, "options": options, "github": github or None, "files": files}
+    (evidence / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return evidence / "manifest.json"
+
+
 def required_tests(policy_path, limit):
     policy = json.loads(Path(policy_path).read_text(encoding="utf-8"))
-    tests = [*policy.get("fail_to_pass", []), *policy.get("pass_to_pass", [])]
+    tests = [*policy.get("fail_to_pass", []), *policy.get("holdout", []), *policy.get("pass_to_pass", [])]
     if not all(isinstance(test, str) and "::" in test for test in tests):
         raise CollectError("Policy test IDs must be classname::name strings")
     return tests[:limit]
@@ -238,11 +431,18 @@ def main():
     parser.add_argument("--reference", required=True, help="Full reference commit SHA.")
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--head", help="Full candidate commit SHA.")
+    target.add_argument("--candidate-patch", type=Path,
+                        help="Unified diff to apply to the base commit; a patch that does not apply is recorded, not run.")
     target.add_argument("--candidates", type=Path,
                         help="Candidates manifest for batch.py; evidence goes to candidates/<id>/candidate.*")
     parser.add_argument("--evidence", type=Path, required=True, help="New or empty directory for the evidence.")
     parser.add_argument("--suite", type=Path, help="Trusted test directory, mounted read-only at /suite.")
-    parser.add_argument("--pytest-args", default="/suite", help="Arguments passed to pytest (shell-style quoting).")
+    parser.add_argument("--runner", choices=sorted(RUNNERS), default="pytest",
+                        help="Test runner: pytest (default), go, jest, or command (needs --test-command).")
+    parser.add_argument("--test-command",
+                        help="For --runner command: a shell command, run in the container, that writes JUnit XML to $K11_JUNIT.")
+    parser.add_argument("--pytest-args", "--test-args", dest="test_args",
+                        help="Arguments for the runner, shell-style quoting. Defaults: pytest /suite, go ./..., jest none.")
     parser.add_argument("--env", action="append", default=[], help="Extra NAME=value for the test container.")
     parser.add_argument("--memory", default="512m")
     parser.add_argument("--pids-limit", type=int, default=128)
@@ -255,6 +455,8 @@ def main():
     parser.add_argument("--isolate-limit", type=int, default=20, help="Most required tests to run alone.")
     parser.add_argument("--static-checks", action="store_true",
                         help="Run ruff and mypy from the image on changed Python files for base and candidate.")
+    parser.add_argument("--api-checks", action="store_true",
+                        help="Check that imports, module attributes and keyword arguments in changed Python files exist.")
     parser.add_argument("--perf-checks", action="store_true",
                         help="Time the policy's performance.tests on reference and candidate (needs --policy).")
     parser.add_argument("--perf-runs", type=int, default=3, help="Timed runs per phase for --perf-checks.")
@@ -274,25 +476,61 @@ def main():
             raise CollectError("--perf-checks needs --policy to know which tests to time")
         if not 1 <= args.perf_runs <= 10:
             raise CollectError("--perf-runs must be between 1 and 10")
+        if args.runner != "pytest" and (args.order_checks or args.perf_checks):
+            raise CollectError("--order-checks and --perf-checks use a pytest plugin, so they need --runner pytest")
+        if (args.runner == "command") != bool(args.test_command):
+            raise CollectError("--test-command goes with --runner command, and --runner command needs it")
+        if args.candidate_patch is not None and not args.candidate_patch.is_file():
+            raise CollectError("--candidate-patch must be a file")
         image = resolve_image(args.image)
-        options = {"suite_dir": args.suite, "pytest_args": shlex.split(args.pytest_args), "env": parse_env(args.env),
+        test_args = RUNNERS[args.runner]["args"] if args.test_args is None else args.test_args
+        options = {"suite_dir": args.suite, "pytest_args": shlex.split(test_args), "env": parse_env(args.env),
                    "memory": args.memory, "pids": args.pids_limit, "cpus": args.cpus, "timeout": args.timeout,
-                   "repeat": args.repeat}
+                   "repeat": args.repeat, "runner": args.runner, "test_command": args.test_command}
         order_tests = required_tests(args.policy, args.isolate_limit) if args.order_checks else None
         if args.perf_checks:
             options.update(perf_tests=performance_tests(args.policy), perf_runs=args.perf_runs)
-        heads = ([(evidence / "candidates" / item["id"], item["head"]) for item in load_manifest(args.candidates)]
-                 if args.candidates else [(evidence, args.head)])
-        jobs = [(evidence, "base", args.base, heads[0][1]), (evidence, "reference", args.reference, None)]
+        if args.candidates:
+            items = load_manifest(args.candidates)
+            heads = []
+            for item in items:
+                directory = evidence / "candidates" / item["id"]
+                head = item.get("head")
+                if item.get("patch"):
+                    directory.mkdir(parents=True, exist_ok=True)
+                    record = apply_patch(args.repo, args.base, item["patch"])
+                    (directory / "candidate.apply.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+                    head = record["commit"]
+                if head:
+                    heads.append((directory, head))
+        elif args.candidate_patch:
+            record = apply_patch(args.repo, args.base, args.candidate_patch)
+            (evidence / "candidate.apply.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+            heads = [(evidence, record["commit"])] if record["applied"] else []
+            if not record["applied"]:
+                print(f"candidate patch did not apply: {record['error']}", file=sys.stderr)
+        else:
+            heads = [(evidence, args.head)]
+        first = heads[0][1] if heads else None
+        jobs = [(evidence, "base", args.base, first), (evidence, "reference", args.reference, None)]
         jobs += [(directory, "candidate", sha, sha) for directory, sha in heads]
         for directory, phase, sha, static_head in jobs:
-            static = changed_python(args.repo, args.base, static_head) if args.static_checks and static_head else None
-            if phase == "base" and static is not None and args.candidates:
-                static = sorted({path for _, head in heads for path in changed_python(args.repo, args.base, head)})
-            record = capture(args.repo, image, directory, phase, sha, order_tests=order_tests, static_paths=static, **options)
+            changed = changed_python(args.repo, args.base, static_head) if static_head else []
+            if phase == "base" and len(heads) > 1:
+                changed = sorted({path for _, head in heads for path in changed_python(args.repo, args.base, head)})
+            static = changed if args.static_checks and static_head else None
+            api = changed if args.api_checks and static_head else None
+            record = capture(args.repo, image, directory, phase, sha, order_tests=order_tests, static_paths=static,
+                             api_paths=api, **options)
             print(f"{directory.relative_to(evidence) / phase}: exit {record['exit_code']}", file=sys.stderr)
+        commits = {"base": args.base, "reference": args.reference,
+                   "candidates": {str(directory.relative_to(evidence)) or ".": sha for directory, sha in heads}}
+        settings = {"runner": args.runner, "test_args": test_args, "repeat": args.repeat, "order_checks": args.order_checks,
+                    "static_checks": args.static_checks, "api_checks": args.api_checks, "perf_checks": args.perf_checks,
+                    "memory": args.memory, "cpus": args.cpus, "pids_limit": args.pids_limit, "timeout": args.timeout}
+        write_manifest(evidence, image, commits, settings)
     except (CollectError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
-        detail = exc.stderr.decode("utf-8", "replace").strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else ""
+        detail = exc.stderr.decode("utf-8", "replace").strip() if isinstance(exc, subprocess.CalledProcessError) and isinstance(exc.stderr, bytes) else ""
         print(f"K11 evidence collector failed: {exc} {detail}".strip(), file=sys.stderr)
         return 2
     print(evidence)

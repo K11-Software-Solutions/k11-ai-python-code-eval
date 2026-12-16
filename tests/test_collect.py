@@ -7,6 +7,8 @@ from unittest import mock
 import json
 
 import collect
+import score
+import sys
 from collect import CollectError, docker_command, export_snapshot, normalize_static, parse_env
 
 
@@ -109,6 +111,152 @@ class CollectTests(unittest.TestCase):
             self.assertEqual((record["perf"], record["run"]), (["suite::test_big"], 2))
             self.assertIn("K11_SELECT=suite::test_big", commands[-1])
             self.assertIn("/k11", " ".join(commands[-1]))
+
+    def test_go_and_jest_output_become_junit(self):
+        go = b"\n".join([
+            b'{"Action":"run","Package":"example.com/units","Test":"TestWhole"}',
+            b'{"Action":"output","Package":"example.com/units","Test":"TestFraction","Output":"units_test.go:9: got 0\\n"}',
+            b'{"Action":"pass","Package":"example.com/units","Test":"TestWhole"}',
+            b'{"Action":"fail","Package":"example.com/units","Test":"TestFraction"}',
+            b'{"Action":"skip","Package":"example.com/units","Test":"TestSlow"}',
+            b'{"Action":"fail","Package":"example.com/units"}',
+            b'{"ImportPath":"example.com/broken","Action":"build-output","Output":"broken.go:3: undefined: x\\n"}',
+            b'{"Action":"fail","Package":"example.com/broken"}', b"not json"])
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "go.xml"
+            path.write_bytes(collect.go_to_junit(go, "k11"))
+            outcomes, messages = score.parse_junit(path, details=True)
+        self.assertEqual(outcomes, {"example.com/units::TestFraction": "failure", "example.com/units::TestSlow": "skipped",
+                                    "example.com/units::TestWhole": "pass", "example.com/broken::[build]": "error"})
+        self.assertIn("got 0", messages["example.com/units::TestFraction"])
+        self.assertIn("undefined: x", messages["example.com/broken::[build]"])
+        jest = json.dumps({"testResults": [
+            {"name": "/case/units.test.js", "status": "failed", "assertionResults": [
+                {"ancestorTitles": ["minutes"], "title": "converts fractions", "status": "failed",
+                 "failureMessages": ["Expected: 30"]},
+                {"ancestorTitles": [], "title": "whole", "status": "passed", "failureMessages": []},
+                {"ancestorTitles": [], "title": "later", "status": "todo"}]},
+            {"name": "/suite/broken.test.js", "status": "failed", "message": "SyntaxError", "assertionResults": []}]}).encode()
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "jest.xml"
+            path.write_bytes(collect.jest_to_junit(b"noise " + jest, "k11"))
+            outcomes = score.parse_junit(path)
+        self.assertEqual(outcomes, {"units.test.js::minutes > converts fractions": "failure", "units.test.js::whole": "pass",
+                                    "units.test.js::later": "skipped", "broken.test.js::[suite]": "error"})
+        xml, note = collect.convert_output("jest", b"garbage", "k11")
+        self.assertEqual(xml, b"")
+        self.assertIn(b"raw jest output", note)
+        self.assertEqual(collect.convert_output("pytest", b"<testsuite/>", "k11"), (b"<testsuite/>", b""))
+
+    def test_runner_scripts_and_command_runner(self):
+        details = {"Image": "sha256:" + "1" * 64, "HostConfig": {"NetworkMode": "none"}, "State": {"OOMKilled": False}}
+        commands = []
+
+        def fake_run(command, name, timeout, label):
+            commands.append(command)
+            return 0, b"<testsuite/>", b"", details
+
+        with TemporaryDirectory() as temp, \
+                mock.patch.object(collect, "export_snapshot", side_effect=lambda repo, sha, dest: dest), \
+                mock.patch.object(collect, "run_container", side_effect=fake_run):
+            root = Path(temp)
+            collect.capture(root, "img", root / "go", "base", "a" * 40, pytest_args=["./..."], runner="go")
+            collect.capture(root, "img", root / "cmd", "base", "a" * 40, pytest_args=[], runner="command",
+                            test_command="mvn -q test && cp target/report.xml \"$K11_JUNIT\"")
+            self.assertEqual(json.loads((root / "cmd" / "base.json").read_text())["runner"], "command")
+        go, cmd = commands
+        self.assertIn("go test -json", " ".join(go))
+        self.assertIn("GOCACHE=/tmp/k11-go-cache", go)
+        self.assertIn("/tmp:rw,exec,nosuid,size=2g", go)
+        self.assertEqual(cmd[cmd.index("--tmpfs") + 1], "/tmp")
+        self.assertEqual(go[-1], "./...")
+        self.assertIn("K11_JUNIT=/tmp/k11-results.xml", cmd)
+        self.assertIn("mvn -q test", cmd[-2])
+
+    def test_api_checks_run_the_probe_on_base_and_candidate(self):
+        details = {"Image": "sha256:" + "1" * 64, "HostConfig": {"NetworkMode": "none"}, "State": {"OOMKilled": False}}
+        commands = []
+        probe = b'{"findings": [{"path": "m.py", "line": 2, "kind": "missing-attribute", "name": "math.nope"}], "errors": []}'
+
+        def fake_run(command, name, timeout, label):
+            commands.append(command)
+            return (0, probe, b"", details) if label.endswith(".api") else (0, b"<testsuite/>", b"", details)
+
+        with TemporaryDirectory() as temp, \
+                mock.patch.object(collect, "run_container", side_effect=fake_run):
+            root = Path(temp)
+
+            def snapshot(repo, sha, dest):
+                dest.mkdir(parents=True)
+                (dest / "m.py").write_text("import math\n")
+                return dest
+
+            with mock.patch.object(collect, "export_snapshot", side_effect=snapshot):
+                for phase in ("reference", "candidate"):
+                    collect.capture(root, "img", root / "ev", phase, "a" * 40, api_paths=["m.py", "gone.py"])
+            result = json.loads((root / "ev" / "candidate.api.json").read_text())
+        self.assertFalse((root / "ev" / "reference.api.json").exists())
+        self.assertEqual((result["paths"], result["findings"][0]["name"]), (["m.py"], "math.nope"))
+        self.assertIn("/k11/k11_api_probe.py", commands[-1][-3])
+        self.assertIn("target=/k11,readonly", " ".join(commands[-1]))
+
+    def test_api_probe_reports_names_that_do_not_exist(self):
+        probe = Path(collect.__file__).resolve().parent / "pytest_plugin" / "k11_api_probe.py"
+        with TemporaryDirectory() as temp:
+            (Path(temp) / "m.py").write_text(
+                "import math\nimport json\nimport not_a_real_pkg_k11\nfrom collections import Nope\n"
+                "try:\n    import ujson_k11\nexcept ImportError:\n    ujson_k11 = None\n"
+                "def f(x):\n    return math.fsum_seconds(x), math.floor(x), sorted(x, reverse=True), "
+                "json.dumps(x, indent=2), math.isclose(1, 2, tolerance=3)\n", encoding="utf-8")
+            result = subprocess.run([sys.executable, str(probe), "m.py"], cwd=temp, capture_output=True, text=True)
+        names = {(item["kind"], item["name"]) for item in json.loads(result.stdout)["findings"]}
+        self.assertEqual(names, {("missing-module", "not_a_real_pkg_k11"), ("missing-name", "collections.Nope"),
+                                 ("missing-attribute", "math.fsum_seconds"),
+                                 ("unexpected-keyword", "math.isclose(tolerance=...)")})
+
+    def git_repo(self, temp):
+        repo = Path(temp) / "repo"
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        (repo / "units.py").write_text("VALUE = 1\n", encoding="utf-8")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "c"], check=True)
+        return repo, subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+    def test_candidate_patch_is_applied_without_a_checkout(self):
+        with TemporaryDirectory() as temp:
+            repo, base = self.git_repo(temp)
+            patch = Path(temp) / "fix.patch"
+            patch.write_text("--- a/units.py\n+++ b/units.py\n@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n", encoding="utf-8")
+            record = collect.apply_patch(repo, base, patch)
+            self.assertTrue(record["applied"])
+            self.assertEqual(collect.apply_patch(repo, base, patch)["commit"], record["commit"])  # deterministic
+            show = subprocess.check_output(["git", "-C", str(repo), "show", f"{record['commit']}:units.py"], text=True)
+            self.assertEqual(show, "VALUE = 2\n")
+            self.assertEqual((repo / "units.py").read_text(), "VALUE = 1\n")
+            patch.write_text("--- a/units.py\n+++ b/units.py\n@@ -1 +1 @@\n-VALUE = 7\n+VALUE = 2\n", encoding="utf-8")
+            bad = collect.apply_patch(repo, base, patch)
+            self.assertEqual((bad["applied"], bad["commit"]), (False, None))
+            self.assertIn("patch", bad["error"])
+            patch.write_text("", encoding="utf-8")
+            self.assertFalse(collect.apply_patch(repo, base, patch)["applied"])
+
+    def test_manifest_lists_every_evidence_file(self):
+        with TemporaryDirectory() as temp:
+            evidence = Path(temp)
+            (evidence / "base.json").write_text("{}")
+            (evidence / "candidates" / "c1").mkdir(parents=True)
+            (evidence / "candidates" / "c1" / "candidate.xml").write_text("<testsuite/>")
+            github = {f"GITHUB_{key}": "" for key in ("RUN_ATTEMPT", "WORKFLOW_REF", "SHA", "SERVER_URL")}
+            with mock.patch.dict("os.environ", {**github, "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "7"}):
+                path = collect.write_manifest(evidence, "sha256:" + "1" * 64, {"base": "a"}, {"runner": "pytest"})
+            manifest = json.loads(path.read_text())
+            self.assertEqual(sorted(manifest["files"]), ["base.json", "candidates/c1/candidate.xml"])
+            self.assertEqual(manifest["github"], {"repository": "o/r", "run_id": "7"})
+            details, issues = score.verify_manifest(evidence, True)
+            self.assertEqual((details["verified"], issues), (True, []))
+
 
 if __name__ == "__main__":
     unittest.main()

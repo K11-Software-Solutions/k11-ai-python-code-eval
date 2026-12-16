@@ -1,5 +1,5 @@
 name: K11 AI Python Code Eval Evidence Collector
-description: Run a trusted pytest suite in a locked-down Docker container for base, reference and candidate commits.
+description: Run a trusted test suite (pytest, Go, Jest or any JUnit command) in a locked-down Docker container for base, reference and candidate.
 branding:
   icon: package
   color: green
@@ -17,10 +17,13 @@ inputs:
     description: Full reference fix commit SHA.
     required: true
   head:
-    description: Full candidate commit SHA. Leave empty when using candidates.
+    description: Full candidate commit SHA. Leave empty when using candidate-patch or candidates.
+    default: ''
+  candidate-patch:
+    description: Path to a unified diff to apply to the base commit (no checkout). A patch that does not apply is recorded and scored FAIL (patch_did_not_apply).
     default: ''
   candidates:
-    description: Candidates manifest (version 1, list of id, model, head) to collect evidence for many candidates at once.
+    description: Candidates manifest (version 1, list of id, model, and head or patch) to collect evidence for many candidates at once.
     default: ''
   evidence:
     description: New or empty trusted directory for the six evidence files, outside the candidate checkout.
@@ -28,9 +31,15 @@ inputs:
   suite:
     description: Optional trusted test directory, mounted read-only at /suite. Leave empty if the image already contains the suite.
     default: ''
+  runner:
+    description: Test runner, pytest (default), go (go test -json), jest (jest --json) or command (test-command writes JUnit XML to $K11_JUNIT).
+    default: pytest
+  test-command:
+    description: For runner command, the shell command run inside the container. It must write JUnit XML to $K11_JUNIT.
+    default: ''
   pytest-args:
-    description: Arguments passed to pytest inside the container (shell-style quoting, never evaluated by a shell).
-    default: /suite
+    description: Arguments for the runner inside the container (shell-style quoting, never evaluated by a shell). Empty uses the runner default (pytest /suite, go ./..., jest none).
+    default: ''
   env:
     description: Extra NAME=value lines for the test container, one per line.
     default: ''
@@ -61,6 +70,12 @@ inputs:
   static-checks:
     description: Set true to run ruff and mypy from the test image on changed Python files for base and candidate.
     default: 'false'
+  api-checks:
+    description: Set true to check, inside the test image, that imports, module attributes and keyword arguments in changed Python files exist (catches hallucinated APIs).
+    default: 'false'
+  attest:
+    description: Set true to create a signed GitHub build-provenance attestation for the evidence manifest.json. The workflow needs id-token write and attestations write permissions.
+    default: 'false'
   perf-checks:
     description: Set true to time the policy's performance.tests on reference and candidate. Needs policy.
     default: 'false'
@@ -71,6 +86,18 @@ outputs:
   evidence:
     description: Absolute path of the evidence directory.
     value: ${{ steps.collect.outputs.evidence }}
+  head:
+    description: Candidate commit that was tested; for candidate-patch, the commit built from the patch (empty if it did not apply).
+    value: ${{ steps.collect.outputs.head }}
+  patch-applied:
+    description: For candidate-patch, true or false.
+    value: ${{ steps.collect.outputs.patch-applied }}
+  manifest:
+    description: Path of manifest.json, which lists a SHA-256 digest for every evidence file.
+    value: ${{ steps.collect.outputs.manifest }}
+  attestation-url:
+    description: URL of the signed attestation, when attest is true.
+    value: ${{ steps.attest.outputs.attestation-url }}
 runs:
   using: composite
   steps:
@@ -85,6 +112,10 @@ runs:
         REFERENCE_SHA: ${{ inputs.reference }}
         HEAD_SHA: ${{ inputs.head }}
         CANDIDATES: ${{ inputs.candidates }}
+        CANDIDATE_PATCH: ${{ inputs.candidate-patch }}
+        RUNNER: ${{ inputs.runner }}
+        TEST_COMMAND: ${{ inputs.test-command }}
+        API_CHECKS: ${{ inputs.api-checks }}
         EVIDENCE_PATH: ${{ inputs.evidence }}
         SUITE_PATH: ${{ inputs.suite }}
         PYTEST_ARGS: ${{ inputs.pytest-args }}
@@ -102,7 +133,13 @@ runs:
         PERF_RUNS: ${{ inputs.perf-runs }}
       run: |
         flags=()
-        if [[ -n "$CANDIDATES" ]]; then flags+=(--candidates "$CANDIDATES"); else flags+=(--head "$HEAD_SHA"); fi
+        if [[ -n "$CANDIDATES" ]]; then flags+=(--candidates "$CANDIDATES")
+        elif [[ -n "$CANDIDATE_PATCH" ]]; then flags+=(--candidate-patch "$CANDIDATE_PATCH")
+        else flags+=(--head "$HEAD_SHA"); fi
+        flags+=(--runner "$RUNNER")
+        if [[ -n "$TEST_COMMAND" ]]; then flags+=(--test-command "$TEST_COMMAND"); fi
+        if [[ -n "$PYTEST_ARGS" ]]; then flags+=(--test-args "$PYTEST_ARGS"); fi
+        if [[ "$API_CHECKS" == true ]]; then flags+=(--api-checks); fi
         if [[ -n "$SUITE_PATH" ]]; then flags+=(--suite "$SUITE_PATH"); fi
         if [[ -n "$POLICY_PATH" ]]; then flags+=(--policy "$POLICY_PATH"); fi
         if [[ "$ORDER_CHECKS" == true ]]; then flags+=(--order-checks); fi
@@ -113,6 +150,19 @@ runs:
         done <<< "$EXTRA_ENV"
         evidence=$(python3 -I "$ACTION_DIR/../collect.py" --repo "$REPO_PATH" --image "$IMAGE" \
           --base "$BASE_SHA" --reference "$REFERENCE_SHA" --evidence "$EVIDENCE_PATH" \
-          --pytest-args "$PYTEST_ARGS" --memory "$MEMORY" --pids-limit "$PIDS_LIMIT" --cpus "$CPUS" \
+          --memory "$MEMORY" --pids-limit "$PIDS_LIMIT" --cpus "$CPUS" \
           --timeout "$PHASE_TIMEOUT" --repeat "$REPEAT" --isolate-limit "$ISOLATE_LIMIT" "${flags[@]}")
         printf 'evidence=%s\n' "$evidence" >> "$GITHUB_OUTPUT"
+        printf 'manifest=%s\n' "$evidence/manifest.json" >> "$GITHUB_OUTPUT"
+        if [[ -f "$evidence/candidate.apply.json" ]]; then
+          python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print("head=" + (r["commit"] or "")); print("patch-applied=" + str(r["applied"]).lower())' \
+            "$evidence/candidate.apply.json" >> "$GITHUB_OUTPUT"
+        elif [[ -n "$HEAD_SHA" ]]; then
+          printf 'head=%s\n' "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Attest the evidence manifest
+      id: attest
+      if: inputs.attest == 'true'
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-path: ${{ steps.collect.outputs.manifest }}

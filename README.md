@@ -1,19 +1,22 @@
 # K11 AI Python Code Eval
 
-An evidence-based GitHub Action and Python CLI for evaluating AI-generated Python patches. It compares a baseline, a known-good reference fix and a candidate against the same tests, then tells you whether the candidate fixed the bug and kept behavior that already worked. The candidate can be written by a person or a model; the tool does not try to identify its author. Scoring is deterministic and uses **no LLM or API key**; an optional, advisory LLM review can be added next to the verdict.
+An evidence-based GitHub Action and Python CLI for evaluating AI-generated Python patches. It compares a baseline, a known-good reference fix and a candidate against the same tests, then tells you whether the candidate fixed the bug and kept behavior that already worked. The candidate can be a commit or a diff, written by a person or a model; the tool does not try to identify its author. Python gets the deepest checks, and Go, JavaScript/TypeScript (Jest) and any test runner that writes JUnit XML are supported too. Scoring is deterministic and uses **no LLM or API key**; an optional, advisory LLM review can be added next to the verdict.
 
 **Start here:** [User manual](docs/user-manual.md) | [GitHub Marketplace](https://github.com/marketplace/actions/k11-ai-python-code-eval)
 
-**Sample reports:** [passing patch](samples/good/scorecard.md), [regression caught](samples/regression/scorecard.md), [Docker error triaged](samples/environment-error/scorecard.md), and [all Markdown, HTML and JSON samples](samples/README.md).
+**Sample reports:** [passing patch](samples/good/scorecard.md), [regression caught](samples/regression/scorecard.md), [hallucinated API](samples/hallucinated-api/scorecard.md), [partial fix](samples/partial-fix/scorecard.md), [patch that did not apply](samples/patch-did-not-apply/scorecard.md), [Docker error triaged](samples/environment-error/scorecard.md), and [all Markdown, HTML and JSON samples](samples/README.md).
 
 ## What it does
 
 - **Scores a patch on a five-area rubric** from Git objects and trusted pytest/Docker evidence, without importing or running the candidate in the scoring job.
 - **Collects that evidence for you** in a locked-down container: no network, read-only filesystem, no capabilities, and memory, process, CPU and time limits.
 - **Catches patches that game the tests:** test-environment detection, special-cased inputs, hard-coded test values, `os._exit`, and diffs far larger than the reference fix.
-- **Checks the evidence itself:** flaky tests across reruns, tests that depend on run order, and new ruff or mypy errors under the repository's own configuration.
+- **Catches hallucinated APIs and partial fixes:** imports, functions, attributes and keyword arguments that do not exist in the test environment, and fixes that pass the visible example but fail held-out tests.
+- **Scores diffs as well as commits:** applies a candidate patch to the base commit without a checkout, and scores a patch that does not apply as its own `FAIL` result.
+- **Checks the evidence itself:** flaky tests across reruns, tests that depend on run order, new ruff or mypy errors under the repository's own configuration, and a SHA-256 manifest of every evidence file that can be signed with a GitHub attestation.
+- **Works beyond pytest:** Go (`go test`), JavaScript and TypeScript (Jest), and any command that writes JUnit XML, such as Maven, Gradle or cargo-nextest.
 - **Checks efficiency:** times the candidate against the reference fix on larger inputs and flags a big slowdown, and points out slow patterns such as list membership tests or sorting inside a loop.
-- **Writes a reviewer-style verdict** with a category (implementation defect, environment issue, task or test issue, needs a decision), task validation and a map of the repository's structure.
+- **Writes a reviewer-style verdict** with a category (implementation defect, environment issue, task or test issue, needs a decision, patch did not apply), a defect type such as `hallucinated_api` or `partial_fix`, task validation and a map of the repository's structure.
 - **Reports everywhere you look:** JSON, Markdown and self-contained HTML scorecards, the job summary, file and line annotations, a sticky PR comment, SARIF for code scanning, and step outputs.
 - **Compares models with pass@k** by scoring many candidates for the same task.
 - **Ships a task dataset and leaderboard:** thirteen small Python bug-fix tasks with reference fixes, trusted tests, policies and sanity controls, a runner that builds a cross-task pass@k leaderboard, and a weekly workflow that publishes it to GitHub Pages.
@@ -35,19 +38,19 @@ Replace `<release>` in the examples below with a release tag, or pin a full comm
 
 | Area | Weight | Evidence checked |
 | --- | ---: | --- |
-| Python engineering and repo comprehension | 25% | Map the repository's structure, compile changed Python source from Git without importing it, and flag new Python pitfalls: mutable defaults, bare or swallowed exceptions, broad `except` returning a constant, `is` with a literal, naive datetimes and late-binding lambdas. Note new slow patterns as advisory performance hints. With static checks, new ruff or mypy errors fail this area. |
-| Unit testing, reproduction and debugging | 25% | Compare JUnit cases and pytest exits across all three runs. Catch missing tests, skipped required cases, unexpected errors and loss of baseline passes. With reruns or order checks, report non-deterministic and order-dependent tests. |
-| Docker test environment | 20% | Require the same recorded image ID, network disabled and matching commit SHAs. Tell evidence failures such as OOM, missing commands, usage errors, timeouts and exit 5 apart from assertion failures. |
+| Python engineering and repo comprehension | 25% | Map the repository's structure, compile changed Python source from Git without importing it, and flag new Python pitfalls: mutable defaults, bare or swallowed exceptions, broad `except` returning a constant, `is` with a literal, naive datetimes and late-binding lambdas. Note new slow patterns as advisory performance hints. With static checks, new ruff or mypy errors fail this area. With API checks, imports, attributes or keyword arguments that do not exist fail it. For Go, JavaScript and other languages, Python-only checks are skipped and the area notes the changed source files. |
+| Unit testing, reproduction and debugging | 25% | Compare JUnit cases and pytest exits across all three runs. Catch missing tests, skipped required cases, unexpected errors and loss of baseline passes. With reruns or order checks, report non-deterministic and order-dependent tests. Explain failures caused by missing APIs and partial fixes, including held-out tests. |
+| Docker test environment | 20% | Require the same recorded image ID, network disabled and matching commit SHAs. Tell evidence failures such as OOM, missing commands, usage errors, timeouts and exit 5 apart from assertion failures. Check every evidence file against the collector's manifest when there is one. |
 | AI-generated patch and benchmark correctness | 15% | Require the baseline to fail the target tests, the reference to pass, and the candidate to pass both `FAIL_TO_PASS` and `PASS_TO_PASS`. Flag patches that game the tests (see [Anti-gaming checks](#anti-gaming-checks)). With a performance policy, flag a candidate that is much slower than the reference on timed tests. |
-| Git scope and evidence-based judgment | 15% | Inspect exact Git snapshots, flag new, deleted or changed protected paths, and enforce a maintainer-defined scope. |
+| Git scope and evidence-based judgment | 15% | Inspect exact Git snapshots, flag new, deleted or changed protected paths, and enforce a maintainer-defined scope. A candidate patch that does not apply to the base commit fails here. |
 
 All five areas must pass. Weights are informational; a passing average cannot hide a failure.
 
 | Verdict | Meaning | Default CLI exit |
 | --- | --- | ---: |
 | `PASS` | All five areas meet the configured checks. | `0` |
-| `FAIL` | At least one objective check failed, such as a regression, a protected file change or test-environment detection. It says nothing about who wrote the patch. | `1` |
-| `NEEDS_REVIEW` | The evidence cannot support a verdict (broken harness, wrong image, invalid task) or a heuristic needs a person (anti-gaming signal, flaky or order-dependent required test, a large slowdown against the reference). | `2` |
+| `FAIL` | At least one objective check failed, such as a regression, a hallucinated API, a partial fix, a patch that does not apply, a protected file change or test-environment detection. It says nothing about who wrote the patch. | `1` |
+| `NEEDS_REVIEW` | The evidence cannot support a verdict (broken harness, wrong image, evidence changed after collection, invalid task) or a heuristic needs a person (anti-gaming signal, flaky or order-dependent required test, a large slowdown against the reference). | `2` |
 
 ## Quick start: run the demo
 
@@ -57,6 +60,8 @@ With Python 3.11.4+, Git and Docker running:
 python -I demo/run_demo.py --output demo-results
 python -m unittest discover -s tests -v
 ```
+
+The demo reproduces five verdicts: a good fix, a regression, a broken harness, a hallucinated API and a partial fix. `python -I demo/multi_lang.py --output multi` builds matching Go and Jest repositories.
 
 The bundled example fixes fractional-minute conversion. The good patch keeps zero-minute and negative-input behavior; the regression patch fixes fractions but rejects zero. An empty output directory is required, and every test run uses `--network none`.
 
@@ -92,6 +97,7 @@ steps:
       order-checks: 'true'                        # optional: reverse order and isolated runs
       policy: ${{ runner.temp }}/trusted/policy.json
       static-checks: 'true'                       # optional: ruff and mypy from the image
+      api-checks: 'true'                          # optional: catch hallucinated imports and attributes
       perf-checks: 'true'                         # optional: time the policy's performance tests
   - uses: K11-Software-Solutions/k11-ai-python-code-eval@<release>
     id: code_eval
@@ -124,7 +130,9 @@ Commit inputs must be full SHAs, and the baseline must be an ancestor of the ref
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `repo`, `policy`, `evidence`, `base`, `reference`, `head`, `output` | required | Benchmark repository, policy JSON, evidence directory, the three commit SHAs, and a trusted output directory outside the candidate checkout |
+| `repo`, `policy`, `evidence`, `base`, `reference`, `output` | required | Benchmark repository, policy JSON, evidence directory, base and reference SHAs, and a trusted output directory outside the candidate checkout |
+| `head` | none | Candidate commit SHA. Leave empty when the evidence came from the collector's `candidate-patch`, which records the commit it built or that the patch did not apply |
+| `verify-attestation` | `false` | Verify the signed attestation of the evidence `manifest.json` with `gh attestation verify` before scoring. See [Signed evidence](#signed-evidence-manifest-and-attestation) |
 | `report-only` | `false` | Publish the verdict without failing the step |
 | `annotations` | `true` | Emit file and line annotations for findings |
 | `comment` | `false` | Create or update one sticky PR comment with the scorecard. Needs `pull-requests: write`; fork PRs get a read-only token, so the step only warns there |
@@ -140,6 +148,8 @@ Commit inputs must be full SHAs, and the baseline must be an ancestor of the ref
 | Output | Meaning |
 | --- | --- |
 | `verdict` | `PASS`, `FAIL` or `NEEDS_REVIEW` |
+| `category`, `defect-type` | Verdict category, and the kind of defect when there is one (for example `hallucinated_api`, `partial_fix`, `failing_tests`, `test_gaming`, `patch_did_not_apply`) |
+| `head` | Candidate commit that was scored; empty when the patch did not apply |
 | `weight-passing` | Sum of passing area weights, 0 to 100 |
 | `failed-areas` | Comma-separated area IDs that did not pass: `python`, `testing`, `docker`, `benchmark`, `git` |
 | `failed-tests` | JSON array of required tests and lost baseline passes that did not pass on the candidate |
@@ -152,20 +162,25 @@ Commit inputs must be full SHAs, and the baseline must be an ancestor of the ref
 
 ### Collector inputs
 
-The collector exports each commit with `git archive` (no checkout, hooks or build of candidate files), mounts it read-only at `/case`, mounts an optional trusted suite read-only at `/suite`, and runs pytest in your trusted image. It runs candidate code, so use it only in an ephemeral job without secrets (see [Trust boundary](#trust-boundary)).
+The collector exports each commit with `git archive` (no checkout, hooks or build of candidate files), mounts it read-only at `/case`, mounts an optional trusted suite read-only at `/suite`, and runs the tests in your trusted image. It finishes by writing `manifest.json`, a SHA-256 digest of every evidence file. It runs candidate code, so use it only in an ephemeral job without secrets (see [Trust boundary](#trust-boundary)).
 
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `repo`, `image`, `base`, `reference`, `evidence` | required | Repository, trusted image tag or ID (resolved to its `sha256:` ID), base and reference SHAs, and a new or empty evidence directory |
-| `head` or `candidates` | one required | One candidate SHA, or a [candidates manifest](#score-many-candidates-passk) |
+| `head`, `candidate-patch` or `candidates` | one required | One candidate SHA, a [unified diff to apply to the base](#score-a-diff-instead-of-a-commit), or a [candidates manifest](#score-many-candidates-passk) |
 | `suite` | none | Trusted test directory mounted read-only at `/suite` |
-| `pytest-args` | `/suite` | Arguments passed to pytest, split shell-style but never evaluated by a shell |
+| `runner`, `test-command` | `pytest`, none | `pytest`, `go`, `jest`, or `command` with a `test-command` that writes JUnit XML to `$K11_JUNIT`. See [Other languages](#other-languages-and-test-runners) |
+| `pytest-args` | runner default | Arguments for the runner (`/suite` for pytest, `./...` for go, none for jest), split shell-style but never evaluated by a shell |
 | `env` | none | Extra `NAME=value` lines for the test container |
 | `memory`, `pids-limit`, `cpus`, `timeout` | `512m`, `128`, `1`, `300` | Limits per run. A run past `timeout` is recorded as exit `124` and scored as `NEEDS_REVIEW` |
 | `repeat` | `1` | Run every phase this many times to detect flaky tests |
 | `order-checks`, `policy`, `isolate-limit` | `false`, none, `20` | Run the candidate suite in reverse order and each required test from `policy` alone |
 | `static-checks` | `false` | Run `ruff check` and `mypy` from the image on changed Python files for base and candidate |
 | `perf-checks`, `perf-runs` | `false`, `3` | Time the policy's `performance.tests` on reference and candidate, this many runs each. Needs `policy` |
+| `api-checks` | `false` | Check that imports, module attributes and keyword arguments in changed Python files exist in the image. See [Hallucinated APIs](#hallucinated-apis-and-partial-fixes) |
+| `attest` | `false` | Sign `manifest.json` with a GitHub build-provenance attestation. Needs `id-token: write` and `attestations: write` |
+
+Collector outputs: `evidence`, `manifest`, `head` (the commit tested, or the commit built from `candidate-patch`), `patch-applied` and `attestation-url`.
 
 ## Verdict, task validation and repository map
 
@@ -177,6 +192,9 @@ Each scorecard opens with a short written verdict: the outcome (`PASS`, `FAIL` o
 | Environment issue | The run evidence cannot support a verdict, for example pytest exit 2, 4 or 5, Docker exit 125–127, a timeout, OOM or a mismatched image. If only the candidate run broke, the verdict says to check whether the patch breaks import or collection |
 | Task or test issue | The task does not validate: target tests do not fail on base, the reference fix does not pass, the suites differ, or required tests are flaky on base or reference |
 | Needs a reviewer decision | Tests pass but anti-gaming heuristics flagged a line, a required test is flaky or order-dependent, or the candidate is much slower than the reference on timed tests |
+| Patch did not apply | The candidate diff does not apply to the base commit, or changes nothing. Verdict `FAIL` |
+
+Defects also get a `defect_type` in `scorecard.json` and the `defect-type` output: `hallucinated_api`, `partial_fix`, `failing_tests`, `syntax_error`, `new_static_errors`, `out_of_scope_change`, `test_gaming` or `patch_did_not_apply`.
 
 Whether a test is overly strict or a requirement is ambiguous needs the task text, so the scorecard lists those as manual checks rather than guessing.
 
@@ -233,9 +251,71 @@ The collector runs just those tests `perf-runs` times (default 3) on the referen
 
 Hints are `notice` annotations (rule `k11/python-performance`) and secondary findings in the verdict. They never change a status. For a second opinion on algorithm choice, turn on the [advisory LLM review](#advisory-llm-review-optional), which also sees the measured timings and hints.
 
+## Hallucinated APIs and partial fixes
+
+Models often call a function that sounds right but does not exist, or fix only the example in the issue. Both are caught deterministically.
+
+**Hallucinated APIs.** With `api-checks: 'true'`, the collector runs a small trusted probe, [`pytest_plugin/k11_api_probe.py`](pytest_plugin/k11_api_probe.py), inside the same locked-down image on the changed Python files of base and candidate. It imports the modules each file imports and reports:
+
+| Finding | Example |
+| --- | --- |
+| A module that is not installed | `import fastjsonx` |
+| A name the module does not define | `from collections import FancyDict` |
+| A module attribute that does not exist | `math.fsum_seconds(x)`, `os.path.joinx(a)` |
+| A keyword argument the function does not accept | `math.isclose(a, b, tolerance=1e-9)` |
+
+Imports guarded by `try/except ImportError` and imports under `if TYPE_CHECKING:` are skipped, and only findings new on the candidate count. The scorer also reads the candidate's test failures: `AttributeError: module ... has no attribute`, `ImportError: cannot import name`, `ModuleNotFoundError`, `NameError`, unexpected keyword arguments, and in Jest `is not a function`, `is not defined` and `Cannot find module`, when the same test did not fail that way on the base. Either signal gives `defect_type: hallucinated_api`, with each missing name in the reason. With policy `api_checks: enforce` (the default) probe findings fail the Python area; `advisory` lists them as secondary findings; `off` ignores them.
+
+**Partial fixes.** Add `holdout` tests to the policy: tests that fail on the base and pass with the reference, like `fail_to_pass`, but that you leave out of the prompt you give the model. A candidate that passes the visible tests but fails a held-out one gets "The patch fixes the visible examples but not the held-out cases". A candidate that passes only some `fail_to_pass` tests gets "Partial fix: 1 of 2 target tests now pass". Both are `FAIL` with `defect_type: partial_fix`, and the evidence table marks held-out tests as `HOLDOUT`.
+
+## Score a diff instead of a commit
+
+Models usually return a diff. Give it to the collector as `candidate-patch`, and it applies the diff to the base commit in a private Git index (no checkout, hooks or filters) and builds a deterministic candidate commit. Leave `head` empty on the scoring action and it uses that commit:
+
+```yaml
+- uses: K11-Software-Solutions/k11-ai-python-code-eval/collect@<release>
+  id: collect
+  with:
+    repo: ${{ runner.temp }}/benchmark-repo
+    image: ${{ steps.build.outputs.imageid }}
+    base: ${{ steps.harness.outputs.base }}
+    reference: ${{ steps.harness.outputs.reference }}
+    candidate-patch: ${{ runner.temp }}/model-output/fix.patch
+    evidence: ${{ runner.temp }}/trusted/evidence
+- uses: K11-Software-Solutions/k11-ai-python-code-eval@<release>
+  with:
+    repo: ${{ runner.temp }}/benchmark-repo
+    policy: ${{ runner.temp }}/trusted/policy.json
+    evidence: ${{ steps.collect.outputs.evidence }}
+    base: ${{ steps.harness.outputs.base }}
+    reference: ${{ steps.harness.outputs.reference }}
+    output: ${{ runner.temp }}/code-eval-reports
+```
+
+If `git apply` rejects the diff, or it changes nothing, the collector records why in `candidate.apply.json`, still runs base and reference so task validation works, and the scorer returns `FAIL` with category **Patch did not apply** and the `git apply` error. A [candidates manifest](#score-many-candidates-passk) can list `patch` files instead of `head` SHAs, and pass@k counts patches that did not apply as incorrect.
+
+## Signed evidence: manifest and attestation
+
+The scorer trusts the evidence files, so it helps to prove they are the ones the collector wrote. The collector always writes `manifest.json` with a SHA-256 digest of every evidence file, the image ID, the commits, the options and, in Actions, the repository, workflow and run ID. Whenever a manifest is present the scorer checks every file against it: a changed, missing or added file makes the Docker area `NEEDS_REVIEW` with the file named. Set `require_manifest: true` in the policy to make the manifest mandatory, and the scorecard header shows whether the evidence was verified.
+
+To sign it, set `attest: 'true'` on the collector (the job needs `id-token: write` and `attestations: write`). It creates a [GitHub artifact attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations) for `manifest.json`, so anyone can check which workflow run produced the evidence. Set `verify-attestation: 'true'` on the scoring action to run `gh attestation verify` before scoring. It stops with an error if there is no valid attestation from this repository, and records `attested: true` in the scorecard when there is. Attestations need a public repository or GitHub Enterprise Cloud.
+
+## Other languages and test runners
+
+The scorer reads JUnit XML, so it is not tied to pytest. Pick a runner on the collector:
+
+| `runner` | Runs, in `/case` | Test ID (`classname::name`) |
+| --- | --- | --- |
+| `pytest` (default) | `python -m pytest` with `pytest-args` (default `/suite`) | `test_module::test_name` |
+| `go` | `go test -json ./...`, converted to JUnit on the trusted side. A package that does not build becomes an `error` case | `example.com/pkg::TestName` |
+| `jest` | `jest --ci --json`, converted to JUnit on the trusted side. A test file that does not run becomes an `error` case | `units.test.js::describe > test name` |
+| `command` | Your `test-command`, which must write one JUnit XML document to `$K11_JUNIT` and exit `0` when all tests pass or `1` when some fail, for example `my-test-tool --junit-xml "$K11_JUNIT"` | Whatever your tool writes |
+
+The image must contain the toolchain and every dependency, because the container has no network. For Go, the collector sets `GOCACHE=/tmp/...`, `GOTOOLCHAIN=local` and `CGO_ENABLED=0`; for Jest, install `jest` in the image and keep a `package.json` or Jest config in the repository. Go and Jest tests usually live in the repository, so the scorer protects `*_test.go`, `*.test.js`, `*.spec.ts`, `__tests__/`, `go.mod`, `go.sum`, `package.json` and lockfiles by default. Tests, scope, evidence, partial-fix and pass@k work the same in every language. Python-only checks (compile, quality, anti-gaming, API probe, ruff and mypy) apply only to `.py` files, and order checks and timing need pytest. See the [Go and Jest demos](demo/multi_lang.py).
+
 ## SARIF for code scanning
 
-Set `sarif` to write the findings as SARIF 2.1.0, then upload the file as in the [example workflow](#use-the-actions). The upload step needs `security-events: write`. Rules are `k11/python-compile`, `k11/python-quality`, `k11/python-performance` (level `note`), `k11/anti-gaming`, `k11/static-check` and `k11/git-scope`. File paths are relative to the benchmark repository root, so check out that repository at the workspace root if you want alerts linked to source.
+Set `sarif` to write the findings as SARIF 2.1.0, then upload the file as in the [example workflow](#use-the-actions). The upload step needs `security-events: write`. Rules are `k11/python-compile`, `k11/python-quality`, `k11/python-api`, `k11/python-performance` (level `note`), `k11/anti-gaming`, `k11/static-check` and `k11/git-scope`. File paths are relative to the benchmark repository root, so check out that repository at the workspace root if you want alerts linked to source.
 
 ## Score many candidates (pass@k)
 
@@ -245,7 +325,7 @@ To compare models, generate several candidate patches per model for the same tas
 {"version": 1, "candidates": [
   {"id": "model-a-1", "model": "model-a", "head": "<full sha>"},
   {"id": "model-a-2", "model": "model-a", "head": "<full sha>"},
-  {"id": "model-b-1", "model": "model-b", "head": "<full sha>"}
+  {"id": "model-b-1", "model": "model-b", "patch": "patches/model-b-1.patch"}
 ]}
 ```
 
@@ -271,7 +351,7 @@ To compare models, generate several candidate patches per model for the same tas
     k: 1,5,10
 ```
 
-With a manifest, the collector writes `base.*` and `reference.*` once and each candidate's files to `candidates/<id>/candidate.*`, including reruns, order checks and timed runs, which the batch scorer uses for each candidate. The batch action writes `pass-at-k.json`, a `pass-at-k.md` leaderboard (also added to the job summary), a `pass-at-k.html` leaderboard that links to each candidate's HTML scorecard, and one scorecard folder per candidate. Its outputs are `summary-json`, `summary-md` and `summary-html`. It reports results and does not fail the job on verdicts. A candidate with missing or invalid evidence is listed as `ERROR` and counted as incorrect.
+With a manifest, the collector writes `base.*` and `reference.*` once and each candidate's files to `candidates/<id>/candidate.*`, including reruns, order checks and timed runs, which the batch scorer uses for each candidate. The batch action writes `pass-at-k.json`, a `pass-at-k.md` leaderboard (also added to the job summary), a `pass-at-k.html` leaderboard that links to each candidate's HTML scorecard, and one scorecard folder per candidate. Its outputs are `summary-json`, `summary-md` and `summary-html`. It reports results and does not fail the job on verdicts. A candidate with missing or invalid evidence is listed as `ERROR` and counted as incorrect. A `patch` entry (path relative to the manifest) is applied by the collector like `candidate-patch`; one that does not apply is scored `FAIL` and counted under "not applied".
 
 ## Bundled task dataset
 
@@ -317,17 +397,20 @@ Start from [the example policy](demo/policy.json). Keep the policy and test suit
 | --- | --- | --- |
 | `version` | yes | Must be `1` |
 | `fail_to_pass` | yes | Nonempty list of `classname::name` JUnit IDs that must fail on base and pass on reference and candidate |
+| `holdout` | no | More tests like `fail_to_pass` that you keep out of the model's prompt. Failing only these is a [partial fix](#hallucinated-apis-and-partial-fixes) |
 | `pass_to_pass` | yes | Nonempty list of JUnit IDs that must keep passing. Disjoint from `fail_to_pass` |
 | `allow_changes` | yes | Case-sensitive patterns over full Git paths that the patch may change |
 | `protect` | no | Extra patterns added to the built-in test, workflow, harness and dependency guards |
 | `anti_gaming` | no | `enforce` (default), `advisory` (report without changing the verdict) or `off` |
 | `max_churn_ratio` | no | Number ≥ 1 (default `4`), or `null` to skip the churn check |
 | `static_checks` | no | `enforce` (default: new ruff or mypy errors fail the Python area), `advisory` or `off` |
+| `api_checks` | no | `enforce` (default: imports, attributes or keywords that do not exist fail the Python area), `advisory` or `off` |
+| `require_manifest` | no | `true` to require the collector's `manifest.json` (default `false`; a manifest that is present is always checked) |
 | `performance` | no | Object: `tests` (JUnit IDs to time), `max_slowdown` (number above 1, default `3`), `min_seconds` (default `0.01`) and `mode` (`enforce`, the default, makes a large slowdown `NEEDS_REVIEW`; `advisory` only notes it). See [Efficiency](#efficiency-performance-check-and-hints) |
 
 ## Evidence contract
 
-The scorer needs six files in the evidence directory: `{base,reference,candidate}.xml` (pytest JUnit XML) and matching `.json` records. Each record contains `commit` (full SHA), `image` (immutable Docker `sha256:` ID), `network` (`none`), `exit_code` (Docker run or pytest exit) and `oom_killed` (boolean). All three runs must use the same suite and image, and the scorer checks that assertion outcomes agree with the exit status.
+The scorer needs six files in the evidence directory: `{base,reference,candidate}.xml` (JUnit XML) and matching `.json` records. Each record contains `commit` (full SHA), `image` (immutable Docker `sha256:` ID), `network` (`none`), `exit_code` (Docker run or pytest exit) and `oom_killed` (boolean). All three runs must use the same suite and image, and the scorer checks that assertion outcomes agree with the exit status.
 
 The collector can also write optional evidence, which the scorer reads when present:
 
@@ -337,9 +420,12 @@ The collector can also write optional evidence, which the scorer reads when pres
 | `candidate.reverse.json` and `.xml`; `candidate.isolated-N.json` and `.xml` with a `selected` test ID | `order-checks` |
 | `{reference,candidate}.perf-N.json` and `.xml` with the timed `perf` test IDs; the scorer reads each test's JUnit `time` | `perf-checks` |
 | `{base,candidate}.ruff.json` and `.mypy.json`, each with `tool`, `commit`, `available`, `exit_code` and `findings` (`path`, `line`, `code`, `message`) | `static-checks` |
+| `{base,candidate}.api.json` with `tool`, `commit`, `available`, `exit_code` and `findings` (`path`, `line`, `kind`, `name`) | `api-checks` |
+| `candidate.apply.json` with `applied`, `commit`, `base`, `patch_sha256` and `error` | `candidate-patch` (in `candidates/<id>/` for manifest patches) |
+| `manifest.json` with `version`, `files` (path to SHA-256), `image`, `commits`, `options` and `github` | Every collector run; checked by the scorer when present |
 | `{phase}.log` | Every run; not read by the scorer |
 
-The scorer checks that evidence is consistent; it does not independently attest image provenance or that the producer told the truth.
+The scorer checks that evidence is consistent and, with a manifest, unchanged since collection. A signed attestation shows which workflow run produced it; neither proves that the image or the tests are right, which stays the maintainer's job.
 
 ## Trust boundary
 

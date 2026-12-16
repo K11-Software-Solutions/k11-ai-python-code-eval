@@ -20,8 +20,11 @@ inputs:
     description: Full reference fix commit SHA.
     required: true
   head:
-    description: Full candidate commit SHA.
-    required: true
+    description: Full candidate commit SHA. Leave empty when the evidence came from the collector's candidate-patch, which records the commit it built (or that the patch did not apply).
+    default: ''
+  verify-attestation:
+    description: Set true to verify the signed GitHub attestation of the evidence manifest.json (from the collector's attest input) before scoring. Needs gh and the attestation in this repository.
+    default: 'false'
   output:
     description: Trusted directory for the scorecards (JSON, Markdown and HTML), outside the candidate checkout.
     required: true
@@ -74,6 +77,15 @@ outputs:
   failed-tests:
     description: JSON array of required tests and baseline passes that did not pass on the candidate.
     value: ${{ steps.score.outputs.failed-tests }}
+  head:
+    description: Candidate commit that was scored (empty when the candidate patch did not apply).
+    value: ${{ steps.score.outputs.head }}
+  category:
+    description: Verdict category (none, implementation_defect, needs_decision, environment_issue, task_issue or patch_did_not_apply).
+    value: ${{ steps.score.outputs.category }}
+  defect-type:
+    description: Kind of defect when there is one, such as hallucinated_api, partial_fix, failing_tests, test_gaming or patch_did_not_apply.
+    value: ${{ steps.score.outputs.defect-type }}
   findings-count:
     description: Number of file/line findings (annotations) in the scorecard.
     value: ${{ steps.score.outputs.findings-count }}
@@ -137,13 +149,23 @@ runs:
         JUDGE_MODEL: ${{ inputs.judge-model }}
         JUDGE_EFFORT: ${{ inputs.judge-effort }}
         ISSUE_PATH: ${{ inputs.issue }}
+        VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
+        TARGET_REPO: ${{ github.repository }}
       run: |
         flags=()
         if [[ "$REPORT_ONLY" == true ]]; then flags+=(--report-only); fi
+        if [[ -n "$HEAD_SHA" ]]; then flags+=(--head "$HEAD_SHA"); fi
+        if [[ "$VERIFY_ATTESTATION" == true ]]; then
+          if ! GH_TOKEN="$K11_TOKEN" gh attestation verify "$EVIDENCE_PATH/manifest.json" --repo "$TARGET_REPO" >&2; then
+            echo "::error title=K11 AI Python Code Eval::The evidence manifest has no valid signed attestation from $TARGET_REPO; not scoring."
+            exit 2
+          fi
+          flags+=(--attested)
+        fi
         rc=0
         verdict=$(env -u K11_TOKEN -u ANTHROPIC_API_KEY python3 -I "$ACTION_DIR/score.py" --repo "$REPO_PATH" --policy "$POLICY_PATH" \
           --evidence "$EVIDENCE_PATH" --base "$BASE_SHA" --reference "$REFERENCE_SHA" \
-          --head "$HEAD_SHA" --output "$REPORT_PATH" "${flags[@]}") || rc=$?
+          --output "$REPORT_PATH" "${flags[@]}") || rc=$?
         case "$verdict" in
           PASS|FAIL|NEEDS_REVIEW)
             printf 'verdict=%s\n' "$verdict" >> "$GITHUB_OUTPUT"

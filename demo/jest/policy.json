@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "fail_to_pass": ["units.test.js::minutesToSeconds > converts fractional minutes"],
+  "pass_to_pass": ["units.test.js::minutesToSeconds > converts whole minutes", "units.test.js::minutesToSeconds > keeps zero"],
+  "allow_changes": ["units.js"]
+}
