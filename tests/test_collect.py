@@ -246,7 +246,8 @@ class CollectTests(unittest.TestCase):
             (evidence / "base.json").write_text("{}")
             (evidence / "candidates" / "c1").mkdir(parents=True)
             (evidence / "candidates" / "c1" / "candidate.xml").write_text("<testsuite/>")
-            with mock.patch.dict("os.environ", {"GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "7"}):
+            github = {f"GITHUB_{key}": "" for key in ("RUN_ATTEMPT", "WORKFLOW_REF", "SHA", "SERVER_URL")}
+            with mock.patch.dict("os.environ", {**github, "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "7"}):
                 path = collect.write_manifest(evidence, "sha256:" + "1" * 64, {"base": "a"}, {"runner": "pytest"})
             manifest = json.loads(path.read_text())
             self.assertEqual(sorted(manifest["files"]), ["base.json", "candidates/c1/candidate.xml"])
