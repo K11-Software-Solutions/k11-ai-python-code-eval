@@ -4,7 +4,7 @@
 
 This document explains how the evaluator is built and why, one idea at a time. It is written so that someone who has tested software by hand, but has not worked with AI code benchmarks, can follow every step. Each idea comes with a small worked example, and most examples use the same tiny bug so you only have to learn it once.
 
-If you only have ten minutes, read [1. The problem](#1-the-problem-this-tool-solves), [3. Three commits](#3-three-commits-base-reference-and-candidate), [5. FAIL_TO_PASS and PASS_TO_PASS](#5-fail_to_pass-and-pass_to_pass) and [9. Verdicts](#9-from-five-areas-to-one-verdict).
+If you only have ten minutes, read [1. The problem](#1-the-problem-this-tool-solves), [3. Three commits](#3-three-commits-base-reference-and-candidate) (including [why we need all three](#why-we-need-all-three)), [5. FAIL_TO_PASS and PASS_TO_PASS](#5-fail_to_pass-and-pass_to_pass) and [9. Verdicts](#9-from-five-areas-to-one-verdict).
 
 ## Contents
 
@@ -130,15 +130,71 @@ def minutes_to_seconds(minutes):
 
 These exact patches are in [`demo/run_demo.py`](../demo/run_demo.py), and their real scorecards are in [`samples/`](../samples/README.md).
 
-### Why each commit is needed
+### Why we need all three
 
-| Commit | Question it answers | What goes wrong without it |
+A manual tester's instinct is "run the tests on the patch and see if they pass". That is one commit. A careful tester knows it is not enough: you also need to know what the tests did **before** the change, and whether the tests can be passed **at all**. Each of the three commits answers one of those questions, and none of them can stand in for another.
+
+| Commit | What it proves | Plain-language role |
 | --- | --- | --- |
-| Base | Does the test actually detect the bug? | A test that already passes on buggy code proves nothing |
-| Reference | Is the task solvable with these tests, in this environment? | If even the maintainer's fix fails, the task or harness is broken, not the candidate |
-| Candidate | Does this patch fix the bug and keep everything else? | Nothing to judge |
+| **Base** | The bug is real and the tests detect it; and which behavior already worked | The "before" photo |
+| **Reference** | The task is solvable with these exact tests, in this exact environment | The control sample |
+| **Candidate** | Whether this patch fixed the bug and kept what worked | The thing under test |
 
-The reference is also a **yardstick**: the scorer compares the candidate's size (churn), speed and literals to it.
+#### One column of results is not enough
+
+The scorer reads every test as a row of three outcomes: base, reference, candidate. The same candidate outcome can mean very different things depending on the other two columns:
+
+| Base | Reference | Candidate | What it means | Verdict direction |
+| --- | --- | --- | --- | --- |
+| failure | pass | **pass** | The patch fixed the bug | Good |
+| pass | pass | **pass** | Existing behavior kept | Good |
+| pass | pass | **failure** | The patch broke something that worked: a regression | `FAIL` |
+| failure | pass | **failure** | The patch did not fix the bug | `FAIL` |
+| failure | **failure** | **failure** | Even the known-good fix fails: the task, test or environment is broken, not the patch | `NEEDS_REVIEW` |
+| **pass** | pass | pass, for a test listed as FAIL_TO_PASS | The "bug test" passes on buggy code, so it detects nothing | `NEEDS_REVIEW` (task invalid) |
+| failure | failure | failure, for a test listed as PASS_TO_PASS | This test was already broken before anyone touched the code | `NEEDS_REVIEW` (task invalid) |
+
+Look at the candidate column alone: "pass" appears in rows that mean "fixed", "kept" and "task is invalid", and "failure" appears in rows that mean "regression", "not fixed" and "not the patch's fault". Only the base and reference columns tell them apart.
+
+#### What goes wrong with only the candidate
+
+This is "just run the tests on the patch".
+
+- **A green run may prove nothing.** Suppose the person who wrote the task added `assert minutes_to_seconds(1) == 60` as the bug test. It passes on the candidate. But it also passes on the buggy base, because `int(1) * 60` is 60. A candidate that changed nothing at all would "pass". Only the base run reveals that this test never detected the bug.
+- **A red run cannot be blamed on anyone.** If `test_zero_minutes` fails on the candidate, was it broken by the patch, or was it already failing before? Without the base you cannot say "regression".
+
+#### What goes wrong without the base (reference and candidate only)
+
+- **We cannot tell "fix the bug" tests from "keep working" tests.** FAIL_TO_PASS means "failed on base"; PASS_TO_PASS means "passed on base". Without a base run, the policy's groups are unverified claims.
+- **We cannot prove the bug is real.** The reference passing means nothing if the tests also passed before the fix.
+- **We cannot separate new problems from old ones.** The scorer reports only *new* findings: new Python pitfalls, new ruff or mypy errors, new missing APIs, tests that passed on base and now fail. If the repository already had 12 mypy errors, the candidate is not blamed for them. That comparison needs the base.
+- **We cannot check scope.** "Which files did the patch change?" is the difference between base and candidate. A diff from a model is also applied to the base.
+
+#### What goes wrong without the reference (base and candidate only)
+
+- **An unsolvable task looks like a bad patch.** Suppose the test image is missing a library that any correct fix needs, or a test asserts an exact error message that the issue never mentions. Every candidate fails, and without a reference we would mark every model `FAIL`. Because the reference also fails in the same image with the same tests, the scorer says `NEEDS_REVIEW` with category **Task or test issue**, and no model is blamed. This is the "control sample" in a lab experiment: if the control fails, the experiment is broken.
+- **We lose the yardstick.** Several checks compare the candidate with the reference:
+  - **Churn:** the candidate changed 40 lines where the reference needed 2 (anti-gaming, [11](#11-anti-gaming-checks)).
+  - **Test literals:** a value from the tests appears in the candidate but not in the reference fix, a hint of hard-coding.
+  - **Speed:** the candidate is 5.6x slower than the reference on the timed test ([14](#14-efficiency-timing-and-slow-patterns)).
+  - **Mutation testing:** mutants are small mistakes in the *reference* fix, used to check that the tests are strong ([15](#15-testing-the-tests-mutation-testing)).
+  - **The advisory review** compares the candidate diff with the reference diff ([20](#20-advisory-llm-judge)).
+
+#### Why not just compare the candidate's code with the reference's code?
+
+Because correct fixes can look different. The reference says `60 * minutes`; Candidate A says `minutes * 60`. Both are right. A textual comparison would reject A; the tests accept both. The reference is used to prove the tests are fair and to give size and speed baselines, never as "the one right answer".
+
+#### Applied to the running example
+
+| Question | Answered by | In the example |
+| --- | --- | --- |
+| Is the half-minute bug real, and does the test catch it? | Base | `test_fractional_minutes` fails on base: 0 instead of 30 |
+| Which behaviors already worked? | Base | Whole, zero and negative minutes pass on base |
+| Can the bug be fixed so these tests pass, in this image? | Reference | All four tests pass with `60 * minutes` |
+| Did Candidate A fix it and keep the rest? | Candidate, against both | Yes: `PASS` |
+| Did Candidate B fix it and keep the rest? | Candidate, against both | Fixed the bug but lost zero minutes: `FAIL` |
+
+The scorer also checks the relationship between the three: they must be three different commits, and the base must be an ancestor of both the reference and the candidate, so all three are compared from the same starting point.
 
 ## 4. Tests, test IDs and outcomes
 
