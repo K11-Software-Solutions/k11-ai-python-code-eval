@@ -4,7 +4,7 @@
 
 An evidence-based GitHub Action and Python CLI for evaluating AI-generated Python patches. It compares a baseline, a known-good reference fix and a candidate against the same tests, then tells you whether the candidate fixed the bug and kept behavior that already worked. The candidate can be a commit or a diff, written by a person or a model; the tool does not try to identify its author. Python gets the deepest checks, and Go, JavaScript/TypeScript (Jest) and any test runner that writes JUnit XML are supported too. Scoring is deterministic and uses **no LLM or API key**; an optional, advisory LLM review can be added next to the verdict.
 
-**Start here:** [User manual](docs/user-manual.md) | [GitHub Marketplace](https://github.com/marketplace/actions/k11-ai-python-code-eval) | [PyPI](https://pypi.org/project/k11-eval/) (`pip install k11-eval`)
+**Start here:** [User manual](docs/user-manual.md) | [Design and concepts](docs/DESIGN.md) (FAIL_TO_PASS, PASS_TO_PASS, pass@k and every check, with worked examples) | [GitHub Marketplace](https://github.com/marketplace/actions/k11-ai-python-code-eval) | [PyPI](https://pypi.org/project/k11-eval/) (`pip install k11-eval`)
 
 **Sample reports:** [passing patch](samples/good/scorecard.md), [regression caught](samples/regression/scorecard.md), [hallucinated API](samples/hallucinated-api/scorecard.md), [partial fix](samples/partial-fix/scorecard.md), [patch that did not apply](samples/patch-did-not-apply/scorecard.md), [Docker error triaged](samples/environment-error/scorecard.md), and [all Markdown, HTML and JSON samples](samples/README.md).
 
