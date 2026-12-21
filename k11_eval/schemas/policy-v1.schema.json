@@ -1,18 +1,35 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/K11-Software-Solutions/k11-ai-python-code-eval/blob/main/k11_eval/schemas/policy-v1.schema.json",
-  "title": "K11 benchmark policy",
+  "title": "K11 evaluation policy",
   "type": "object",
   "required": [
     "version",
-    "fail_to_pass",
-    "pass_to_pass",
     "allow_changes"
+  ],
+  "allOf": [
+    {
+      "if": {"required": ["mode"], "properties": {"mode": {"const": "pr"}}},
+      "then": {
+        "not": {"anyOf": [
+          {"required": ["holdout"]},
+          {"required": ["max_churn_ratio"]},
+          {"required": ["performance"]},
+          {"required": ["mutation"]},
+          {"required": ["test_sensitivity"]}
+        ]}
+      },
+      "else": {
+        "required": ["fail_to_pass", "pass_to_pass"],
+        "properties": {"fail_to_pass": {"minItems": 1}, "pass_to_pass": {"minItems": 1}}
+      }
+    }
   ],
   "properties": {
     "version": {
       "const": 1
     },
+    "mode": {"enum": ["benchmark", "pr"], "default": "benchmark"},
     "fail_to_pass": {
       "type": "array",
       "items": {
@@ -21,8 +38,7 @@
         "maxLength": 500
       },
       "uniqueItems": true,
-      "minItems": 1,
-      "description": "classname::name JUnit IDs that must fail on base and pass on reference and candidate."
+      "description": "classname::name JUnit IDs that must fail on base and pass on candidate (and reference in benchmark mode)."
     },
     "pass_to_pass": {
       "type": "array",
@@ -32,7 +48,6 @@
         "maxLength": 500
       },
       "uniqueItems": true,
-      "minItems": 1,
       "description": "JUnit IDs that must keep passing."
     },
     "holdout": {

@@ -461,10 +461,11 @@ def parse_env(values):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--repo", type=Path, required=True, help="Git repository holding all three commits.")
+    parser.add_argument("--repo", type=Path, required=True, help="Git repository holding the requested commits.")
     parser.add_argument("--image", required=True, help="Trusted test image tag or ID; resolved to its sha256 ID.")
     parser.add_argument("--base", required=True, help="Full base commit SHA.")
-    parser.add_argument("--reference", required=True, help="Full reference commit SHA.")
+    parser.add_argument("--mode", choices=score.MODES, default="benchmark")
+    parser.add_argument("--reference", help="Full reference commit SHA (required only in benchmark mode).")
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--head", help="Full candidate commit SHA.")
     target.add_argument("--candidate-patch", type=Path,
@@ -501,6 +502,19 @@ def main(argv=None):
     parser.add_argument("--mutation-limit", type=int, default=mutate.DEFAULT_LIMIT, help="Most mutants to run.")
     args = parser.parse_args(argv)
     try:
+        pr = args.mode == "pr"
+        if pr:
+            if not args.head or args.reference or not args.policy:
+                raise CollectError("PR mode requires --head and --policy, and does not accept --reference or patch manifests")
+            if args.runner != "pytest" or args.perf_checks or args.mutation_checks:
+                raise CollectError("PR collection uses the trusted pytest suite; performance and mutation checks require benchmark mode")
+            score.read_policy(args.policy, mode="pr")
+            for sha in (args.base, args.head):
+                score.sha_commit(args.repo, sha)
+            score.require(args.base != args.head, "Base and candidate must be distinct commits")
+            score.git(args.repo, "merge-base", "--is-ancestor", args.base, args.head)
+        elif not args.reference:
+            raise CollectError("Benchmark mode requires --reference")
         evidence = args.evidence.resolve()
         evidence.mkdir(parents=True, exist_ok=True)
         if any(evidence.iterdir()):
@@ -524,7 +538,7 @@ def main(argv=None):
             raise CollectError("--test-command goes with --runner command, and --runner command needs it")
         if args.candidate_patch is not None and not args.candidate_patch.is_file():
             raise CollectError("--candidate-patch must be a file")
-        controls = score.read_sensitivity_options(score.read_json(args.policy)) if args.policy else []
+        controls = score.read_sensitivity_options(score.read_json(args.policy)) if args.policy and not pr else []
         image = resolve_image(args.image)
         test_args = runner.default_args if args.test_args is None else args.test_args
         options = {"suite_dir": args.suite, "pytest_args": shlex.split(test_args), "env": parse_env(args.env),
@@ -555,7 +569,9 @@ def main(argv=None):
         else:
             heads = [(evidence, args.head)]
         first = heads[0][1] if heads else None
-        jobs = [(evidence, "base", args.base, first), (evidence, "reference", args.reference, None)]
+        jobs = [(evidence, "base", args.base, first)]
+        if not pr:
+            jobs.append((evidence, "reference", args.reference, None))
         jobs += [(directory, "candidate", sha, sha) for directory, sha in heads]
         for directory, phase, sha, static_head in jobs:
             changed = changed_python(args.repo, args.base, static_head) if static_head else []
@@ -584,7 +600,7 @@ def main(argv=None):
                 stem = f"reference.mutant-{record['id'][1:]}"
                 result = capture(args.repo, image, evidence, stem, sha, extra={"mutant": record}, **plain)
                 print(f"{stem} ({record['path']} {record['description']}): exit {result['exit_code']}", file=sys.stderr)
-        commits = {"base": args.base, "reference": args.reference,
+        commits = {"base": args.base, **({"reference": args.reference} if not pr else {}),
                    "candidates": {str(directory.relative_to(evidence)) or ".": sha for directory, sha in heads}}
         if control_shas:
             commits["test_sensitivity"] = control_shas
@@ -592,6 +608,8 @@ def main(argv=None):
                     "static_checks": args.static_checks, "api_checks": args.api_checks, "perf_checks": args.perf_checks,
                     "mutation_checks": args.mutation_limit if args.mutation_checks else 0,
                     "memory": args.memory, "cpus": args.cpus, "pids_limit": args.pids_limit, "timeout": args.timeout}
+        if pr:
+            settings["mode"] = "pr"
         write_manifest(evidence, image, commits, settings)
     except (CollectError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
         detail = exc.stderr.decode("utf-8", "replace").strip() if isinstance(exc, subprocess.CalledProcessError) and isinstance(exc.stderr, bytes) else ""

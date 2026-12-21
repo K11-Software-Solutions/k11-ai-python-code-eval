@@ -6,6 +6,7 @@ K11 AI Python Code Eval asks two questions about a Python patch: **Did it fix th
 
 New to code benchmarks? [Design and concepts](DESIGN.md) explains base, reference and candidate commits, FAIL_TO_PASS and PASS_TO_PASS, the five areas, verdicts and pass@k with worked examples.
 
+- [Everyday PR mode](#everyday-pr-mode)
 - [1. First run](#1-first-run)
 - [2. Read a scorecard](#2-read-a-scorecard)
 - [3. Bring your own benchmark](#3-bring-your-own-benchmark)
@@ -24,6 +25,54 @@ New to code benchmarks? [Design and concepts](DESIGN.md) explains base, referenc
 - [16. Test your tests with mutants](#16-test-your-tests-with-mutants)
 - [17. Check compatibility and test sensitivity](#17-check-compatibility-and-test-sensitivity)
 - [18. Troubleshooting](#18-troubleshooting)
+
+## Everyday PR Mode
+
+Use **PR mode** for routine pull requests written by a developer or an agent. There is no second implementation to write or maintain. Compare the PR's candidate commit against its ancestor base with the same trusted pytest suite in the same Docker image. Keep **benchmark mode** for qualifying a known bug-fix task against a human-reviewed reference or comparing models. It remains the default.
+
+1. Resolve the full Git SHAs in a maintainer-controlled workflow with full history. For a PR head, use `git merge-base <target-tip> <head-sha>` as the base. If testing a synthetic merge commit, compare it with the target commit used to create it.
+2. Build or pull a maintainer-controlled test image with pytest and trusted dependencies. Put the suite at `/suite` in the image, or supply a separate trusted directory through the collector's `suite` input. Run candidate code only inside the restricted test container. Do not build the Dockerfile, load workflow or policy code, or discover tests from the candidate checkout. For untrusted PRs, use a trusted, read-only workflow without secrets or write tokens.
+3. Start with the [minimal PR policy](../README.md#everyday-pr-mode) and tailor `allow_changes` to your repo. `.github/*` is protected; use `protect` to add your own protected paths. If you allow edits to repository tests, run those separately from this fixed-suite comparison.
+4. Pass `mode: pr` to both actions and the same policy, base, candidate and evidence paths. Omit the reference. Pin both actions to the same release or commit that includes PR mode.
+
+```yaml
+permissions:
+  contents: read
+steps:
+  # Earlier trusted steps fetch the Git objects, resolve SHAs and prepare the image.
+  - uses: K11-Software-Solutions/k11-ai-python-code-eval/collect@<release-with-pr-mode>
+    with:
+      mode: pr
+      repo: ${{ runner.temp }}/pr-repo
+      image: ${{ steps.build.outputs.imageid }}
+      pytest-args: /suite
+      policy: ${{ runner.temp }}/trusted/pr-policy.json
+      base: ${{ steps.revisions.outputs.base }}
+      head: ${{ steps.revisions.outputs.head }}
+      evidence: ${{ runner.temp }}/pr-evidence
+  - uses: K11-Software-Solutions/k11-ai-python-code-eval@<release-with-pr-mode>
+    with:
+      mode: pr
+      repo: ${{ runner.temp }}/pr-repo
+      policy: ${{ runner.temp }}/trusted/pr-policy.json
+      base: ${{ steps.revisions.outputs.base }}
+      head: ${{ steps.revisions.outputs.head }}
+      evidence: ${{ runner.temp }}/pr-evidence
+      output: ${{ runner.temp }}/pr-scorecard
+```
+
+The CLI uses the same options:
+
+```sh
+k11-eval collect --mode pr --repo "$REPO" --image "$IMAGE" --policy "$POLICY" \
+  --base "$BASE" --head "$HEAD_SHA" --evidence "$EVIDENCE" --pytest-args /suite
+k11-eval score --mode pr --repo "$REPO" --policy "$POLICY" \
+  --base "$BASE" --head "$HEAD_SHA" --evidence "$EVIDENCE" --output "$REPORT"
+```
+
+The scorecard records **base and candidate only**. It fails new assertion failures, lost passes, and missing or extra test IDs. An unchanged base failure or unusable evidence gets `NEEDS_REVIEW`, not blamed on the candidate. By default both non-passing verdicts stop the check; use `report-only: 'true'` while rolling it out. A clean verdict covers the supplied tests, not behavior they don't exercise.
+
+For a known bug, optionally list the expected failing test in `fail_to_pass` to require that the candidate fixes it. Use `pass_to_pass` to name critical tests that must pass on both commits, and `contract_compatibility` to opt into checks on declared Python call shapes or named tests. The five weights stay the same, with Git scope at 15%. Held-out benchmark cases, reference-relative performance, mutation, named sensitivity controls, patch inputs, pass@k and the advisory LLM judge remain benchmark-only.
 
 ## 1. First Run
 

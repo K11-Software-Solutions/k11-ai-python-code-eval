@@ -13,6 +13,32 @@ from k11_eval.collect import CollectError, docker_command, export_snapshot, norm
 
 
 class CollectTests(unittest.TestCase):
+    def test_pr_collects_only_base_and_candidate_with_the_same_suite(self):
+        base, head = "a" * 40, "b" * 40
+
+        def fake_capture(repo, image, evidence, phase, sha, **options):
+            record = {"exit_code": 0, "commit": sha}
+            (evidence / f"{phase}.json").write_text(json.dumps(record), encoding="utf-8")
+            return record
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            policy = root / "policy.json"
+            policy.write_text(json.dumps({"version": 1, "mode": "pr", "allow_changes": ["*.py"]}), encoding="utf-8")
+            with (mock.patch.object(collect, "resolve_image", return_value="sha256:" + "a" * 64),
+                  mock.patch.object(score, "sha_commit", side_effect=lambda repo, sha: sha),
+                  mock.patch.object(score, "git"),
+                  mock.patch.object(collect, "changed_python", return_value=[]),
+                  mock.patch.object(collect, "capture", side_effect=fake_capture) as capture):
+                rc = collect.main(["--mode", "pr", "--repo", temp, "--image", "test", "--base", base,
+                                   "--head", head, "--policy", str(policy), "--evidence", str(root / "evidence")])
+            self.assertEqual(rc, 0)
+            self.assertEqual([call.args[3:5] for call in capture.call_args_list], [("base", base), ("candidate", head)])
+            self.assertEqual(capture.call_args_list[0].kwargs, capture.call_args_list[1].kwargs)
+            manifest = score.read_json(root / "evidence/manifest.json")
+            self.assertEqual(manifest["commits"], {"base": base, "candidates": {".": head}})
+            self.assertEqual(manifest["options"]["mode"], "pr")
+
     def test_collects_named_controls_in_manifest_without_candidate_reruns(self):
         base, reference, head, control = (letter * 40 for letter in "abcd")
         phases = {}

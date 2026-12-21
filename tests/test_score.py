@@ -67,9 +67,99 @@ class ScoreTests(unittest.TestCase):
     def test_all_five_areas_pass(self):
         report = self.report()
         self.assertEqual(report["verdict"], "PASS")
+        self.assertNotIn("mode", report)
+        self.assertEqual(report["commits"]["reference"], self.reference)
         self.assertEqual(report["weight_passing"], 100)
         self.assertEqual(report["test_comparisons"][0]["base"], "failure")
         self.assertIn("Required Test Evidence", markdown(report))
+
+    def pr_report(self, **extra):
+        self.policy.write_text(json.dumps({"version": 1, "mode": "pr", "allow_changes": ["*.py"], **extra}),
+                               encoding="utf-8")
+        for suffix in ("xml", "json"):
+            (self.root / f"reference.{suffix}").unlink(missing_ok=True)
+        return evaluate(self.repo, self.policy, self.root, self.base, None, self.head, mode="pr")
+
+    def test_pr_fixes_an_existing_failure_without_a_reference_or_required_tests(self):
+        report = self.pr_report()
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["mode"], "pr")
+        self.assertEqual(report["commits"], {"base": self.base, "candidate": self.head})
+        self.assertEqual(report["test_comparisons"], [
+            {"id": TARGET, "group": "PR_OBSERVED", "base": "failure", "candidate": "pass"}])
+        self.assertEqual(report["weight_passing"], 100)
+        self.assertEqual({item["id"]: item["weight"] for item in report["areas"]}["git"], 15)
+        self.assertNotIn("| Reference |", markdown(report))
+        self.assertNotIn("<th>Reference</th>", scorecard_html(report))
+
+    def test_pr_flags_regression_or_skip_even_if_target_is_fixed(self):
+        for outcome, code, status in (("<failure/>", 1, "failure"), ("<skipped/>", 0, "skipped")):
+            with self.subTest(outcome=status):
+                self.write_run("candidate", self.head, code, "", outcome)
+                report = self.pr_report(fail_to_pass=[TARGET])
+                self.assertEqual(report["verdict"], "FAIL")
+                self.assertEqual(report["failed_tests"], [KEPT])
+                self.assertIn({"id": KEPT, "group": "PR_OBSERVED", "base": "pass", "candidate": status},
+                              report["test_comparisons"])
+
+    def test_pr_unchanged_failure_is_not_attributed_to_the_candidate(self):
+        self.write_run("candidate", self.head, 1, "<failure/>", "")
+        report = self.pr_report()
+        self.assertEqual(report["verdict"], "NEEDS_REVIEW")
+        self.assertEqual(report["failed_tests"], [])
+        self.assertIn("Unchanged base failure", markdown(report))
+        self.assertEqual(self.pr_report(fail_to_pass=[TARGET])["verdict"], "FAIL")
+
+    def test_pr_all_skipped_base_is_not_a_valid_baseline(self):
+        self.write_run("base", self.base, 0, "<skipped/>", "<skipped/>")
+        report = self.pr_report()
+        self.assertEqual(report["verdict"], "NEEDS_REVIEW")
+        self.assertIn("All base cases were skipped", markdown(report))
+
+    def test_pr_fails_changed_inventory_and_marks_missing_case(self):
+        (self.root / "candidate.xml").write_text(
+            '<testsuite><testcase classname="suite" name="test_target"/>'
+            '<testcase classname="suite" name="test_extra"/></testsuite>', encoding="utf-8")
+        report = self.pr_report()
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["failed_tests"], [KEPT])
+        self.assertIn(f"| {KEPT} | PR_OBSERVED | pass | missing |", markdown(report))
+
+    def test_pr_untrusted_evidence_needs_review(self):
+        self.write_run("candidate", self.head, 0, "", "", image="sha256:" + "2" * 64)
+        self.assertEqual(self.pr_report()["verdict"], "NEEDS_REVIEW")
+        with self.assertRaisesRegex(EvidenceError, "reference"):
+            evaluate(self.repo, self.policy, self.root, self.base, self.reference, self.head, mode="pr")
+        with self.assertRaisesRegex(EvidenceError, "benchmark-only"):
+            self.pr_report(test_sensitivity={})
+
+    def test_pr_checks_a_declared_call_shape_even_when_the_trusted_tests_pass(self):
+        self.base = self.commit("public API", "def convert(*, unit='min'):\n    return unit\n")
+        self.head = self.commit("breaking API change", "def convert(*, units='min'):\n    return units\n")
+        self.write_run("base", self.base, 0, "", "")
+        self.write_run("candidate", self.head, 0, "", "")
+        report = self.pr_report(contract_compatibility={"python_calls": [
+            {"path": "model.py", "symbol": "convert", "keywords": ["unit"]}]})
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["verdict_summary"]["defect_type"], "contract_break")
+
+    def test_pr_protects_ci_paths_even_when_they_are_in_scope(self):
+        (self.repo / ".github").mkdir()
+        (self.repo / ".github" / "example.yml").write_text("name: sample\n", encoding="utf-8")
+        self.head = self.commit("change CI", "VALUE = 3\n")
+        self.write_run("candidate", self.head, 0, "", "")
+        report = self.pr_report(allow_changes=["*"])
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["verdict_summary"]["defect_type"], "out_of_scope_change")
+        self.assertIn("trusted policy", report["verdict_summary"]["recommendation"])
+
+    def test_pr_docs_only_change_can_pass_with_trusted_results(self):
+        self.git("switch", "--detach", self.base)
+        (self.repo / "README.md").write_text("Only documentation changed.\n", encoding="utf-8")
+        self.head = self.commit("docs", "VALUE = 0\n")
+        self.write_run("base", self.base, 0, "", "")
+        self.write_run("candidate", self.head, 0, "", "")
+        self.assertEqual(self.pr_report(allow_changes=["README.md"])["verdict"], "PASS")
 
     def contract_commits(self, candidate_code, reference_code=None):
         base_code = "def convert(count, *, unit='min'):\n    return count\n"

@@ -28,6 +28,9 @@ AREAS = (
     ("git", "Git scope and evidence-based judgment", 15),
 )
 PHASES = ("base", "reference", "candidate")
+PR_PHASES = ("base", "candidate")
+MODES = ("benchmark", "pr")
+REFERENCE_POLICY_KEYS = ("holdout", "max_churn_ratio", "performance", "mutation", "test_sensitivity")
 PROTECTED = (
     "tests/*", "test/*", "*/tests/*", "*/test/*", "test_*.py", "*_test.py", "*/test_*.py", "*/*_test.py",
     "conftest.py", "*/conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg",
@@ -169,11 +172,17 @@ def read_sensitivity_options(policy):
     return controls
 
 
-def read_policy(path):
+def read_policy(path, mode="benchmark"):
     policy = read_json(path)
     require(type(policy.get("version")) is int and policy["version"] == 1, "Unsupported policy version")
-    target = strings(policy.get("fail_to_pass"), "fail_to_pass")
-    regressions = strings(policy.get("pass_to_pass"), "pass_to_pass")
+    require(mode in MODES and policy.get("mode", "benchmark") == mode, "Policy mode must match the selected mode")
+    pr = mode == "pr"
+    if pr:
+        unsupported = sorted(set(REFERENCE_POLICY_KEYS).intersection(policy))
+        require(not unsupported, "PR mode does not support benchmark-only policy keys: " + ", ".join(unsupported))
+    parse_cases = test_ids if pr else strings
+    target = parse_cases(policy.get("fail_to_pass", [] if pr else None), "fail_to_pass", allow_empty=pr)
+    regressions = parse_cases(policy.get("pass_to_pass", [] if pr else None), "pass_to_pass", allow_empty=pr)
     holdout = strings(policy.get("holdout", []), "holdout", allow_empty=True)
     require(not set(target).intersection(regressions), "A test cannot belong to both groups")
     require(not set(holdout).intersection(set(target) | set(regressions)),
@@ -188,7 +197,7 @@ def read_policy(path):
     require(static in {"enforce", "advisory", "off"}, "static_checks must be enforce, advisory or off")
     mode = policy.get("anti_gaming", "enforce")
     require(mode in {"enforce", "advisory", "off"}, "anti_gaming must be enforce, advisory or off")
-    ratio = policy.get("max_churn_ratio", 4)
+    ratio = policy.get("max_churn_ratio", None if pr else 4)
     require(ratio is None or (type(ratio) in (int, float) and ratio >= 1), "max_churn_ratio must be null or a number >= 1")
     mutation = policy.get("mutation", {})
     require(isinstance(mutation, dict) and set(mutation) <= {"min_score", "mode"},
@@ -210,7 +219,7 @@ def read_policy(path):
         perf = {"tests": tests, "max_slowdown": float(slowdown), "min_seconds": float(floor), "mode": perf_mode}
     target = set(target) | set(holdout)
     return (target, set(regressions), strings(policy.get("allow_changes"), "allow_changes"),
-            PROTECTED + tuple(strings(policy.get("protect", []), "protect", allow_empty=True)),
+            ((".github/*",) if pr else PROTECTED) + tuple(strings(policy.get("protect", []), "protect", allow_empty=True)),
             {"anti_gaming": mode, "max_churn_ratio": ratio, "static_checks": static, "performance": perf,
              "holdout": set(holdout), "api_checks": api, "require_manifest": policy.get("require_manifest", False),
              "checks": enabled, "raw": policy, "mutation": mutation,
@@ -659,6 +668,7 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
     outcome = {PASS: "PASS", FAIL: "FAIL", REVIEW: "NEEDS DECISION"}[verdict]
     status = {key: value["status"] for key, value in results.items()}
     extras = extras or {}
+    pr = extras.get("pr")
     secondary, not_defect, defect_type = [], "", ""
     gaming_hits = [note for note in gaming_notes if "line" in note or "changed" in note]
     if issues:
@@ -666,7 +676,8 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         reason = f"The evidence does not support judging the code: {issues[0]}"
         candidate_only = all(issue.startswith("candidate:") for issue in issues)
         not_defect = ("The patch is not counted as defective because the failure is in the run, not in an assertion."
-                      + (" Base and reference ran cleanly, so check whether the patch itself breaks import or collection."
+                      + ((" The base ran cleanly" if pr else " Base and reference ran cleanly")
+                         + ", so check whether the patch itself breaks import or collection."
                          if candidate_only else ""))
         recommendation = "Fix the harness or environment and rerun before judging the patch."
     elif any(item["status"] == "fail" for item in validation):
@@ -679,7 +690,8 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         category = "implementation_defect"
         reason = "The patch changes protected or out-of-scope files: " + "; ".join(
             note.split(": ", 1)[-1] for note in results["git"]["notes"][:3]) + "."
-        recommendation = "Reject: tests, harness and dependency files must not change in a benchmark patch."
+        recommendation = ("Review or split the change; adjust scope only in the trusted policy." if pr else
+                          "Reject: tests, harness and dependency files must not change in a benchmark patch.")
         defect_type = "out_of_scope_change"
     elif status["testing"] == REVIEW and extras.get("unstable"):
         category = "needs_decision"
@@ -729,10 +741,16 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         reason = "The patch makes tests pass by detecting the test environment: " + "; ".join(gaming_hits[:2])
         recommendation = "Reject: product code must not change behavior under pytest."
         defect_type = "test_gaming"
+    elif pr and status["testing"] == REVIEW and extras.get("pr_review"):
+        category = "needs_decision"
+        reason = "The trusted PR comparison needs review: " + " ".join(extras["pr_review"][:3])
+        not_defect = "A failure already present on the base is not attributed to the PR."
+        recommendation = "Resolve the baseline or test-evidence issue, then rerun the same suite."
     elif status["benchmark"] == REVIEW and extras.get("contract_review"):
         category = "needs_decision"
         reason = "Contract compatibility could not be verified: " + "; ".join(extras["contract_review"][:3]) + "."
-        recommendation = "Verify the declaration on base and reference or collect an explicit trusted contract test."
+        recommendation = ("Verify the declaration on the base and candidate or collect an explicit trusted contract test."
+                          if pr else "Verify the declaration on base and reference or collect an explicit trusted contract test.")
     elif status["benchmark"] == REVIEW and extras.get("slow") and not gaming_hits:
         category = "needs_decision"
         reason = "Required tests pass, but the candidate is much slower than the reference fix: " + "; ".join(
@@ -761,10 +779,13 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         recommendation = "Confirm the change is what the task asked for."
     else:
         category = "none"
-        reason = ("All five areas pass: the target tests went from failing to passing, "
+        reason = ("All five areas pass: the trusted suite found no regressions, no unresolved failures, "
+                  "and the change stayed in scope." if pr else
+                  "All five areas pass: the target tests went from failing to passing, "
                   "no baseline pass was lost, and the change stayed in scope.")
         not_defect = ""
-        recommendation = "Accept after a reviewer confirms the fix addresses the root cause, not only the tested example."
+        recommendation = ("Review the change for correctness beyond the observed test coverage." if pr else
+                          "Accept after a reviewer confirms the fix addresses the root cause, not only the tested example.")
     if findings:
         secondary.append(f"{findings} new code-quality finding(s) to review")
     if extras.get("api_static") and defect_type != "hallucinated_api":
@@ -1232,12 +1253,14 @@ def check_contract(repo, trees, runs, issues, options):
     if options is None:
         return None
     items, parsed = [], {}
+    phases = tuple(trees)
     for call in options["python_calls"]:
         path, symbol = call["path"], call["symbol"]
         args = ", ".join([*["arg"] * call["positional"], *(f"{name}=..." for name in call["keywords"])])
         label = f"{path}:{symbol}({args})"
-        mode, status, note = None, PASS, "Declared call binds in base, reference and candidate."
-        for phase in PHASES:
+        mode, status, note = None, PASS, ("Declared call binds in base and candidate." if phases == PR_PHASES else
+                                          "Declared call binds in base, reference and candidate.")
+        for phase in phases:
             blob = trees[phase].get(path)
             try:
                 if blob not in parsed:
@@ -1260,8 +1283,8 @@ def check_contract(repo, trees, runs, issues, options):
                 break
         items.append({"kind": "python_call", "id": label, "status": status, "note": note})
     for test in options["tests"]:
-        outcomes = {phase: runs.get(phase, {}).get("tests", {}).get(test, "unverified") for phase in PHASES}
-        if issues or any(outcomes[phase] != "pass" for phase in ("base", "reference")):
+        outcomes = {phase: runs.get(phase, {}).get("tests", {}).get(test, "unverified") for phase in phases}
+        if issues or any(outcomes[phase] != "pass" for phase in phases[:-1]):
             status = REVIEW
         else:
             status = {"pass": PASS, "failure": FAIL}.get(outcomes["candidate"], REVIEW)
@@ -1342,6 +1365,39 @@ def check_matrix(runs, target, regressions):
         PASS, f"{len(target)} FAIL_TO_PASS and {len(regressions)} PASS_TO_PASS cases passed; no baseline pass was lost.")
 
 
+def check_pr_matrix(runs, target, regressions):
+    base, candidate = (runs[phase]["tests"] for phase in PR_PHASES)
+    notes = [f"{phase}: exit {runs[phase]['exit_code']}, {len(runs[phase]['tests'])} test(s)" for phase in PR_PHASES]
+    missing, extra = set(base) - set(candidate), set(candidate) - set(base)
+    failed = missing | {
+        test for test, outcome in candidate.items()
+        if (outcome == "failure" and base.get(test) != "failure")
+        or (outcome == "skipped" and base.get(test) in ("pass", "failure"))
+        or (test in target and base.get(test) == "failure" and outcome != "pass")
+    }
+    inherited = sorted(test for test in (set(base) & set(candidate)) - target if base[test] == candidate[test] == "failure")
+    review = []
+    if inherited:
+        review.append(f"Unchanged base failure(s): {', '.join(inherited[:5])}.")
+    bad_base = sorted({test for test in target if base.get(test) != "failure"} |
+                      {test for test in regressions if base.get(test) != "pass"})
+    if bad_base:
+        review.append(f"Required outcomes were not established on base: {', '.join(bad_base[:5])}.")
+    if not {"pass", "failure"}.intersection(base.values()):
+        review.append("All base cases were skipped; there is no behavioral baseline.")
+    if "pass" not in candidate.values():
+        review.append("No candidate test demonstrated a passing outcome.")
+    if missing or extra:
+        notes.append(f"Candidate test inventory differs from base: {len(missing)} missing, {len(extra)} extra.")
+    notes.extend(f"{test}: {base.get(test, 'missing')} -> {candidate.get(test, 'missing')}" for test in sorted(failed)[:20])
+    if failed or extra:
+        return area(FAIL, *notes, *review), area(FAIL, "Trusted suite regressed or the test inventory changed."), sorted(failed), review
+    if review:
+        return area(REVIEW, *notes, *review), area(REVIEW, "The PR cannot pass until the baseline evidence is resolved."), [], review
+    return area(PASS, *notes, "Same inventory and no lost baseline passes."), area(
+        PASS, "The candidate passed the trusted comparison; no reference fix was required."), [], review
+
+
 def check_gaming(repo, commits, changed, allowed, findings, options):
     """Apply anti-gaming signals to the benchmark area. Returns (status change, notes, annotations)."""
     if options["anti_gaming"] == "off":
@@ -1391,29 +1447,43 @@ def apply_checks(repo, evidence, options, commits, changed, runs, results, annot
     return details, secondary
 
 
-def test_comparisons(runs, target, regressions, holdout=frozenset()):
+def test_comparisons(runs, target, regressions, holdout=frozenset(), mode="benchmark"):
     groups = (("FAIL_TO_PASS", target - holdout), ("HOLDOUT", target & holdout), ("PASS_TO_PASS", regressions))
+    phases = PHASES
+    if mode == "pr":
+        phases = PR_PHASES
+        base, candidate = (runs.get(phase, {}).get("tests", {}) for phase in phases)
+        observed = {test for test in set(base) | set(candidate)
+                    if base.get(test) != candidate.get(test) or candidate.get(test) == "failure"}
+        groups += (("PR_OBSERVED", observed - target - regressions),)
     return [{"id": test, "group": group,
-             **{phase: runs.get(phase, {}).get("tests", {}).get(test, "unverified") for phase in PHASES}}
+             **{phase: runs.get(phase, {}).get("tests", {}).get(
+                 test, "missing" if mode == "pr" and phase in runs else "unverified") for phase in phases}}
             for group, tests in groups for test in sorted(tests)]
 
 
-def evaluate(repo, policy, evidence, base, reference, head, provenance=None, attested=False, trace=None):
+def evaluate(repo, policy, evidence, base, reference, head, provenance=None, attested=False, trace=None, mode="benchmark"):
     """Score one candidate. provenance is (details, issues) from verify_manifest when the caller checked it already.
 
     trace is an optional agent log (k11 trace v1 or a Claude Code transcript) for the advisory trace audit.
     """
-    target, regressions, allowed, protected, options = read_policy(policy)
-    commits = dict(zip(PHASES, (sha_commit(repo, base), sha_commit(repo, reference), sha_commit(repo, head))))
-    require(len(set(commits.values())) == 3, "Base, reference and candidate must be distinct commits")
-    for commit in (reference, head):
+    pr = mode == "pr"
+    target, regressions, allowed, protected, options = read_policy(policy, mode)
+    require(not reference if pr else bool(reference), "PR mode does not accept a reference" if pr else "Benchmark mode requires a reference")
+    phases, inputs = (PR_PHASES, (base, head)) if pr else (PHASES, (base, reference, head))
+    commits = {phase: sha_commit(repo, value) for phase, value in zip(phases, inputs)}
+    require(len(set(commits.values())) == len(phases), "Base and candidate must be distinct commits" if pr else
+            "Base, reference and candidate must be distinct commits")
+    for commit in inputs[1:]:
         git(repo, "merge-base", "--is-ancestor", base, commit)
-    before, after, reference_tree = tree(repo, base), tree(repo, head), tree(repo, reference)
+    before, after = tree(repo, base), tree(repo, head)
+    reference_tree = None if pr else tree(repo, reference)
     changed = sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
     restricted = [path for path in changed if matches(path, protected) or not matches(path, allowed)]
     scope = area(FAIL, *(f"Protected or out-of-scope change: {path}" for path in restricted)) if restricted else area(
         PASS if changed else REVIEW, f"{len(changed)} changed paths; evaluated against the supplied scope.")
-    annotations = [annotation("error", path, "Protected or out-of-scope change for this benchmark policy.", rule="git-scope")
+    scope_label = "PR" if pr else "benchmark"
+    annotations = [annotation("error", path, f"Protected or out-of-scope change for this {scope_label} policy.", rule="git-scope")
                    for path in restricted]
     runs, issues = {}, []
     details, manifest_issues = provenance if provenance is not None else verify_manifest(evidence, options["require_manifest"])
@@ -1435,25 +1505,41 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
             problem = str(exc)
             issues.append(problem if problem.startswith(f"{phase}:") else f"{phase}: {problem}")
     if not issues and len({run["image"] for run in runs.values()}) != 1:
-        issues.append("All three runs must use the same Docker image ID.")
+        issues.append("Base and candidate must use the same Docker image ID." if pr else
+                      "All three runs must use the same Docker image ID.")
+    pr_failed, pr_review = [], []
     if issues:
-        docker, testing, benchmark = area(REVIEW, *issues), area(REVIEW, "Fix or supply run evidence first."), area(REVIEW, "No verified benchmark verdict is possible yet.")
+        docker, testing, benchmark = area(REVIEW, *issues), area(REVIEW, "Fix or supply run evidence first."), area(
+            REVIEW, "No verified PR comparison is possible yet." if pr else "No verified benchmark verdict is possible yet.")
     else:
         docker = area(PASS, f"Same recorded image across all runs: {runs['base']['image']}", "All runs recorded network=none and no OOM kill.")
-        testing, benchmark = check_matrix(runs, target, regressions)
+        if pr:
+            testing, benchmark, pr_failed, pr_review = check_pr_matrix(runs, target, regressions)
+        else:
+            testing, benchmark = check_matrix(runs, target, regressions)
     stability = None
     if not issues:
-        stability = check_stability(evidence, commits, runs, target | regressions)
-        escalate, notes = stability_notes(stability, target | regressions)
+        required = target | regressions
+        if pr:
+            required |= set(runs["base"]["tests"]) | set(runs["candidate"]["tests"])
+        stability = check_stability(evidence, commits, runs, required)
+        escalate, notes = stability_notes(stability, required)
         testing["notes"].extend(notes)
         if escalate == REVIEW and testing["status"] == PASS:
             testing["status"] = REVIEW
-        elif escalate == REVIEW and testing["status"] == FAIL and any(
-                test in stability["flaky"].get("candidate", {}) for test in target | regressions):
-            testing["status"] = REVIEW
-            testing["notes"].append("A required test is non-deterministic on the candidate, so the failure is not conclusive.")
+        elif escalate == REVIEW and testing["status"] == FAIL:
+            flaky = stability["flaky"].get("candidate", {})
+            if pr:
+                if pr_failed and set(pr_failed) <= set(flaky) and set(runs["base"]["tests"]) == set(runs["candidate"]["tests"]):
+                    testing["status"] = benchmark["status"] = REVIEW
+                    testing["notes"].append("The detected regressions are non-deterministic on the candidate.")
+            elif any(test in flaky for test in required):
+                testing["status"] = REVIEW
+                testing["notes"].append("A required test is non-deterministic on the candidate, so the failure is not conclusive.")
     info = repo_map(repo, after)
     python, python_annotations, gaming = check_python(repo, before, after, changed, reference_tree, info)
+    if pr and python["status"] == REVIEW:
+        python = area(PASS, *repo_map_notes(info), "No retained Python sources changed; Python compilation is not applicable.")
     static_checked, static_status, static_notes, static_annotations, static_new = (False, None, [], [], 0)
     if options["static_checks"] != "off":
         static_checked, static_status, static_notes, static_annotations, static_new = check_static(
@@ -1485,13 +1571,14 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
         if perf_escalation == REVIEW and benchmark["status"] == PASS:
             benchmark["status"] = REVIEW
     mutation, mutation_escalation = None, None
-    if not issues:
+    if not pr and not issues:
         mutation = check_mutation(repo, evidence, commits, runs, options["mutation"])
         mutation_escalation, notes = mutation_notes(mutation)
         benchmark["notes"].extend(notes)
         if mutation_escalation == REVIEW and benchmark["status"] == PASS:
             benchmark["status"] = REVIEW
-    contract = check_contract(repo, dict(zip(PHASES, (before, reference_tree, after))), runs, issues,
+    trees = {"base": before, "candidate": after} if pr else dict(zip(PHASES, (before, reference_tree, after)))
+    contract = check_contract(repo, trees, runs, issues,
                               options["contract_compatibility"])
     sensitivity = check_sensitivity(repo, evidence, commits, runs, target, regressions, options["test_sensitivity"],
                                     manifest_issues)
@@ -1503,14 +1590,14 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
     check_details, plugin_secondary = apply_checks(repo, evidence, options, commits, changed, runs, results, annotations,
                                                    {"trace": Path(trace)} if trace else None)
     statuses = {value["status"] for value in results.values()}
-    comparisons = test_comparisons(runs, target, regressions, options["holdout"])
-    failed_tests = [item["id"] for item in comparisons if item["candidate"] not in ("pass", "unverified")]
-    if "candidate" in runs and "base" in runs:
+    comparisons = test_comparisons(runs, target, regressions, options["holdout"], mode)
+    failed_tests = pr_failed if pr else [item["id"] for item in comparisons if item["candidate"] not in ("pass", "unverified")]
+    if not pr and "candidate" in runs and "base" in runs:
         candidate_tests = runs["candidate"]["tests"]
         failed_tests.extend(test for test, outcome in sorted(runs["base"]["tests"].items())
                             if outcome == "pass" and candidate_tests.get(test) != "pass" and test not in failed_tests)
     verdict = FAIL if FAIL in statuses else REVIEW if REVIEW in statuses else PASS
-    validation = task_validation(runs, issues, target, regressions, stability, mutation)
+    validation = [] if pr else task_validation(runs, issues, target, regressions, stability, mutation)
     if sensitivity:
         validation.append({"check": "Named known-bad controls are rejected by the specified assertions (advisory)",
                            "status": {PASS: "pass", "WARN": "warn", "UNVERIFIED": "unverified"}[sensitivity["status"]]})
@@ -1523,7 +1610,7 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
               "unstable": [note for note in testing["notes"] if note.startswith(("Non-deterministic", "Order-dependent", "Extra run"))],
               "api_static": api_hits, "api_runtime": runtime_api_errors(runs) if not issues else [],
               "partial": partial_fix(runs, target, options["holdout"]) if testing["status"] == FAIL else None,
-              "plugin_secondary": plugin_secondary,
+              "plugin_secondary": plugin_secondary, "pr": pr, "pr_review": pr_review,
               "contract_break": [f"{item['id']}: {item['note']}" for item in contract_items if item["status"] == FAIL],
               "contract_review": [f"{item['id']}: {item['note']}" for item in contract_items if item["status"] == REVIEW],
               "sensitivity_note": sensitivity_note,
@@ -1536,6 +1623,7 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
         testing["notes"].extend(f"Missing API at run time: {error}." for error in extras["api_runtime"][:5])
     summary = written_verdict(verdict, results, issues, failed_tests, gaming_notes, quality, info, validation, extras)
     return {"schema_version": 1, "verdict": verdict, "verdict_summary": summary, "task_validation": validation,
+            **({"mode": "pr"} if pr else {}),
             "repo_map": info,
             "weight_passing": sum(weight for key, _, weight in AREAS if results[key]["status"] == PASS),
             "commits": commits, "changed_paths": changed, "test_comparisons": comparisons,
@@ -1543,7 +1631,8 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
             "provenance": details, "candidate_patch": candidate_patch, "checks": check_details, "mutation": mutation,
             **({"contract_compatibility": contract} if contract else {}),
             **({"test_sensitivity": sensitivity} if sensitivity else {}),
-            "areas": [{"id": key, "name": name, "weight": weight, **results[key]} for key, name, weight in AREAS],
+            "areas": [{"id": key, "name": "PR behavior and patch correctness" if pr and key == "benchmark" else name,
+                       "weight": weight, **results[key]} for key, name, weight in AREAS],
             "manual_review": "Check task ambiguity, test fairness, hard-coding and whether the patch fixes the root cause. Status is not independent attestation of the supplied artifacts."}
 
 
@@ -1630,6 +1719,10 @@ def markdown(report):
         return re.sub(r"[&<>\\`*\[\]|~]", lambda m: f"&#{ord(m[0])};", s.replace("\n", " ").replace("\r", " "))
 
     lines = [f"# K11 AI Python Code Eval: {report['verdict']}", "", f"Passing area weights: {report['weight_passing']}/100. All five areas must pass.", ""]
+    pr = report.get("mode") == "pr"
+    phases = PR_PHASES if pr else PHASES
+    if pr:
+        lines.append("- Mode: PR (trusted base vs candidate; no reference fix)")
     lines.extend(f"- {phase.title()}: `{sha}`" if sha else f"- {phase.title()}: none (patch did not apply)"
                  for phase, sha in report["commits"].items())
     prov = report.get("provenance")
@@ -1648,10 +1741,13 @@ def markdown(report):
     for result in report["areas"]:
         lines.extend(["", f"## {result['name']} ({result['weight']}%): {result['status']}", ""])
         lines.extend(f"- {safe(note)}" for note in result["notes"])
-    lines.extend(["", "## Required Test Evidence", "", "| Test | Group | Base | Reference | Candidate |",
-                  "| --- | --- | --- | --- | --- |"])
+    lines.extend(["", "## PR Test Evidence" if pr else "## Required Test Evidence", "",
+                  "| Test | Group | " + " | ".join(phase.title() for phase in phases) + " |",
+                  "| " + " | ".join("---" for _ in range(2 + len(phases))) + " |"])
     for item in report["test_comparisons"]:
-        lines.append("| " + " | ".join(safe(item[key]) for key in ("id", "group", *PHASES)) + " |")
+        lines.append("| " + " | ".join(safe(item[key]) for key in ("id", "group", *phases)) + " |")
+    if pr and not report["test_comparisons"]:
+        lines.extend(["", "No changed or explicitly required test outcomes to list."])
     for title, description, columns, rows in optional_rubric_tables(report):
         lines.extend(["", f"## {title}", "", description, "", "| " + " | ".join(columns) + " |",
                       "| " + " | ".join("---" for _ in columns) + " |"])
@@ -1761,8 +1857,11 @@ def provenance_html(report):
 def scorecard_html(report):
     """Render a self-contained HTML scorecard (no scripts or external assets)."""
     verdict, weight = report["verdict"], report["weight_passing"]
+    pr = report.get("mode") == "pr"
+    phases = PR_PHASES if pr else PHASES
     parts = [f'<h1>K11 AI Python Code Eval <span class="badge {esc(verdict)}">{esc(verdict)}</span></h1>',
-             '<p class="sub">Did the patch fix the bug, and did it keep behavior that already worked?</p>',
+             ('<p class="sub">PR mode: trusted base vs candidate (no reference fix).</p>' if pr else
+              '<p class="sub">Did the patch fix the bug, and did it keep behavior that already worked?</p>'),
              '<section class="hero"><div><div class="big">' + esc(weight) + '/100</div>'
              '<div class="sub" style="margin:0">passing area weight. All five areas must pass.</div></div>'
              f'<div class="meter"><div class="bar"><span style="width:{max(0, min(100, int(weight)))}%"></span></div></div>'
@@ -1805,12 +1904,15 @@ def scorecard_html(report):
                                f'<td class="num">{item["candidate_s"]:.4f}</td><td class="num '
                                f'{"lvl-warning" if item["flagged"] else ""}">{esc(item["slowdown"])}x</td></tr>'
                                for item in perf["tests"]) + '</table>')
-    parts.append('<h2>Required test evidence</h2><table><tr><th>Test</th><th>Group</th>'
-                 + "".join(f"<th>{esc(phase.title())}</th>" for phase in PHASES) + '</tr>')
+    parts.append(('<h2>PR test evidence</h2>' if pr else '<h2>Required test evidence</h2>')
+                 + '<table><tr><th>Test</th><th>Group</th>'
+                 + "".join(f"<th>{esc(phase.title())}</th>" for phase in phases) + '</tr>')
     for item in report["test_comparisons"]:
-        cells = "".join(f'<td class="o-{esc(item[phase])}">{esc(item[phase])}</td>' for phase in PHASES)
+        cells = "".join(f'<td class="o-{esc(item[phase])}">{esc(item[phase])}</td>' for phase in phases)
         parts.append(f'<tr><td><code>{esc(item["id"])}</code></td><td>{esc(item["group"])}</td>{cells}</tr>')
     parts.append('</table>')
+    if pr and not report["test_comparisons"]:
+        parts.append('<p class="sub">No changed or explicitly required test outcomes to list.</p>')
     for title, description, columns, rows in optional_rubric_tables(report):
         parts.append(f'<h2>{esc(title)}</h2><p class="sub">{esc(description)}</p><table><tr>'
                      + "".join(f'<th>{esc(column)}</th>' for column in columns) + '</tr>'
@@ -1885,8 +1987,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("repo", "policy", "evidence", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    for name in ("base", "reference"):
-        parser.add_argument(f"--{name}", required=True)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--mode", choices=MODES, default="benchmark")
+    parser.add_argument("--reference", help="Full reference fix SHA (required only in benchmark mode).")
     parser.add_argument("--head", default="", help="Candidate commit. Leave empty to use the collector's applied patch.")
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--trace", type=Path, help="Agent trace (k11 trace v1 JSONL or a Claude Code transcript) to audit.")
@@ -1894,6 +1997,11 @@ def main(argv=None):
                         help="Record that the caller verified a signed attestation of manifest.json.")
     args = parser.parse_args(argv)
     try:
+        if args.mode == "pr":
+            require(args.head and not args.reference, "PR mode requires --head and does not accept --reference")
+            require(not (args.evidence / "candidate.apply.json").exists(), "PR mode expects a candidate commit, not patch evidence")
+        else:
+            require(args.reference, "Benchmark mode requires --reference")
         record = read_apply(args.evidence)
         head = args.head
         if record and not record["applied"]:
@@ -1906,7 +2014,7 @@ def main(argv=None):
                 require(record is not None, "--head is required unless the evidence holds an applied candidate patch")
                 head = record["commit"]
             report = evaluate(args.repo, args.policy, args.evidence, args.base, args.reference, head,
-                              attested=args.attested, trace=args.trace)
+                              attested=args.attested, trace=args.trace, mode=args.mode)
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "scorecard.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         (args.output / "scorecard.md").write_text(markdown(report), encoding="utf-8")

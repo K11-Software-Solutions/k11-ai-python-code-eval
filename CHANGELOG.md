@@ -7,6 +7,8 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
 
 ## Unreleased
 
+- Add opt-in PR mode for two-commit evaluation with a trusted test suite and no reference fix. Benchmark mode stays the default.
+
 ## 0.3.0 - 2026-12-21
 
 ### Added

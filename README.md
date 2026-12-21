@@ -2,7 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/k11-eval)](https://pypi.org/project/k11-eval/)
 
-An evidence-based GitHub Action and Python CLI for evaluating AI-generated Python patches. It compares a baseline, a known-good reference fix and a candidate against the same tests, then tells you whether the candidate fixed the bug and kept behavior that already worked. The candidate can be a commit or a diff, written by a person or a model; the tool does not try to identify its author. Python gets the deepest checks, and Go, JavaScript/TypeScript (Jest) and any test runner that writes JUnit XML are supported too. Scoring is deterministic and uses **no LLM or API key**; an optional, advisory LLM review can be added next to the verdict.
+An evidence-based GitHub Action and Python CLI for evaluating Python patches, whether written by a person or a model. In **benchmark mode** (the default), it compares a baseline, a known-good reference fix and a candidate. In [**PR mode**](#everyday-pr-mode), it compares a base and candidate with the same trusted tests, without a reference fix. Python gets the deepest checks; benchmark mode also collects Go, JavaScript/TypeScript (Jest) and other JUnit evidence. Scoring is deterministic and uses **no LLM or API key**. Benchmark runs can add an optional, advisory LLM review.
 
 **Start here:** [User manual](docs/user-manual.md) | [Design and concepts](docs/DESIGN.md) (FAIL_TO_PASS, PASS_TO_PASS, pass@k and every check, with worked examples) | [GitHub Marketplace](https://github.com/marketplace/actions/k11-ai-python-code-eval) | [PyPI](https://pypi.org/project/k11-eval/) (`pip install k11-eval`)
 
@@ -32,7 +32,7 @@ An evidence-based GitHub Action and Python CLI for evaluating AI-generated Pytho
 | Component | Use it to | CLI |
 | --- | --- | --- |
 | `K11-Software-Solutions/k11-ai-python-code-eval` | Score one candidate and gate or report on it | `k11-eval score`, `k11-eval publish` |
-| `K11-Software-Solutions/k11-ai-python-code-eval/collect` | Produce trusted evidence for base, reference and one or many candidates | `k11-eval collect` |
+| `K11-Software-Solutions/k11-ai-python-code-eval/collect` | Produce trusted evidence for a two-commit PR comparison or a benchmark | `k11-eval collect` |
 | `K11-Software-Solutions/k11-ai-python-code-eval/batch` | Score many candidates and report pass@k per model | `k11-eval batch` |
 | [`dataset/`](dataset/README.md) | Bundled tasks and a runner that scores model patches across all of them | `dataset/k11_dataset.py`, `dataset/generate.py` |
 | `llm-judge` input of the scoring action | Add an advisory Claude review to the scorecard | `k11-eval judge` |
@@ -42,6 +42,8 @@ The code is the [`k11_eval`](k11_eval/) Python package, published on PyPI as [`k
 Replace `<release>` in the examples below with a release tag, or pin a full commit SHA in shared workflows.
 
 ## Five-area rubric
+
+The table describes benchmark mode. PR mode keeps the same weights, including Git scope at 15%, and replaces benchmark correctness with PR behavior and patch correctness.
 
 | Area | Weight | Evidence checked |
 | --- | ---: | --- |
@@ -79,6 +81,25 @@ The bundled example fixes fractional-minute conversion. The good patch keeps zer
 | `demo-results/environment-error/` | `NEEDS_REVIEW` | The same good patch runs with a broken import path, so pytest exits 2 during collection. The patch is not blamed. |
 
 Each folder holds `scorecard.json`, `scorecard.md`, `scorecard.html` and the JUnit XML, container metadata and logs behind them. The [demo workflow](.github/workflows/demo.yml) runs the same demo on GitHub and exercises every component.
+
+## Everyday PR mode
+
+Use this mode to check whether a PR regresses behavior already covered by a trusted suite. Set `mode: pr` on **both** the collector and scorer and set `"mode": "pr"` in a maintainer-controlled policy. Pass the full SHAs for the candidate and an ancestor base (typically the PR merge base); omit `reference`. The policy can be as small as:
+
+```json
+{
+  "version": 1,
+  "mode": "pr",
+  "allow_changes": ["src/*", "tests/*", "docs/*", "README.md"],
+  "require_manifest": true
+}
+```
+
+- **PASS:** The trusted suite has the same test IDs, no new failures or lost passes, and all configured checks pass.
+- **FAIL:** A test regresses, a formerly passing test is skipped, or the test inventory changes. Optional `fail_to_pass` and `pass_to_pass` lists can require specific improvements or kept behavior.
+- **NEEDS_REVIEW:** A failure is unchanged from base, or the run cannot support a comparison (for example, pytest cannot collect tests or the image differs).
+
+The collector runs the same trusted pytest suite on both commits. Keep the image, suite, policy and workflow outside the candidate's control. Allowing a change under `tests/*` does not add those changed tests to the trusted run. Reference-relative performance, benchmark sensitivity and mutation checks, patch files and pass@k remain benchmark-only. See the [PR workflow and CLI examples](docs/user-manual.md#everyday-pr-mode).
 
 ## Use the actions
 
