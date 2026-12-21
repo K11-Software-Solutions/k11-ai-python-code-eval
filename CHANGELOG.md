@@ -7,9 +7,14 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-21
+
 ### Added
-- Opt-in compatibility gate for declared Python calls and JUnit behavior contracts, without changing rubric weights.
-- Advisory test-sensitivity health reports for maintainer-chosen known-bad controls collected in the same Docker environment.
+- `contract_compatibility`: opt-in gate for declared Python call shapes and trusted JUnit behavior contracts.
+  A confirmed break fails the benchmark area; an unverified contract needs review. Rubric weights are unchanged.
+- `test_sensitivity`: advisory benchmark health check for maintainer-selected known-bad commits. The collector
+  runs them in the same Docker image and suite, and the scorecard shows whether the named assertions caught them.
+  A weak or unverified result does not change the candidate verdict.
 
 ## 0.2.0 - 2026-12-16
 
