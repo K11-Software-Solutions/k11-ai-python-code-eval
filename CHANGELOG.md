@@ -7,7 +7,14 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
 
 ## Unreleased
 
-- Add opt-in PR mode for two-commit evaluation with a trusted test suite and no reference fix. Benchmark mode stays the default.
+## 0.4.0 - 2026-12-21
+
+### Added
+- Everyday PR mode (`mode: pr` in both actions, `--mode pr` on the CLI) compares the base and candidate commits with the same trusted pytest suite. No reference fix or API key is required.
+- PR scorecards flag new failures, lost passes and changes to the test inventory. An unchanged base failure or insufficient evidence gets `NEEDS_REVIEW`.
+
+### Compatibility
+- Benchmark mode stays the default and continues to require base, reference and candidate commits. Existing benchmark workflows do not need to change.
 
 ## 0.3.0 - 2026-12-21
 

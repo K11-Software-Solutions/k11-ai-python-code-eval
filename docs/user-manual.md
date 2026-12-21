@@ -40,7 +40,7 @@ permissions:
   contents: read
 steps:
   # Earlier trusted steps fetch the Git objects, resolve SHAs and prepare the image.
-  - uses: K11-Software-Solutions/k11-ai-python-code-eval/collect@<release-with-pr-mode>
+  - uses: K11-Software-Solutions/k11-ai-python-code-eval/collect@v0.4.0
     with:
       mode: pr
       repo: ${{ runner.temp }}/pr-repo
@@ -50,7 +50,7 @@ steps:
       base: ${{ steps.revisions.outputs.base }}
       head: ${{ steps.revisions.outputs.head }}
       evidence: ${{ runner.temp }}/pr-evidence
-  - uses: K11-Software-Solutions/k11-ai-python-code-eval@<release-with-pr-mode>
+  - uses: K11-Software-Solutions/k11-ai-python-code-eval@v0.4.0
     with:
       mode: pr
       repo: ${{ runner.temp }}/pr-repo
