@@ -22,7 +22,8 @@ New to code benchmarks? [Design and concepts](DESIGN.md) explains base, referenc
 - [14. Install the CLI and extend it](#14-install-the-cli-and-extend-it)
 - [15. Audit an agent's trace](#15-audit-an-agents-trace)
 - [16. Test your tests with mutants](#16-test-your-tests-with-mutants)
-- [17. Troubleshooting](#17-troubleshooting)
+- [17. Check compatibility and test sensitivity](#17-check-compatibility-and-test-sensitivity)
+- [18. Troubleshooting](#18-troubleshooting)
 
 ## 1. First Run
 
@@ -103,7 +104,7 @@ An invalid invocation or policy also exits `2`, but without a scorecard. Report-
 | Needs a reviewer decision | Read the flagged lines, find the shared state, time or randomness behind an unstable test, or compare the algorithm with the reference when the candidate is much slower. |
 | Patch did not apply | The diff does not match the base commit. Regenerate it against the exact base you gave the model. |
 
-Implementation defects also carry a **defect type**, in `scorecard.json` and the `defect-type` output, so you can count them across many runs: `hallucinated_api`, `partial_fix`, `failing_tests`, `syntax_error`, `new_static_errors`, `out_of_scope_change`, `test_gaming`, and `patch_did_not_apply` for that category.
+Implementation defects also carry a **defect type**, in `scorecard.json` and the `defect-type` output, so you can count them across many runs: `hallucinated_api`, `partial_fix`, `failing_tests`, `syntax_error`, `new_static_errors`, `out_of_scope_change`, `test_gaming`, `contract_break`, and `patch_did_not_apply` for that category.
 
 The scorecard never decides whether a requirement is ambiguous or a test is overly strict, because that needs the task text. Task validation lists those as `manual` checks.
 
@@ -334,7 +335,40 @@ Before you trust a benchmark, check that its tests would catch a wrong fix. Muta
 
 To check a whole dataset without Docker, run `python dataset/k11_dataset.py check --mutation`. It runs the same mutants with your local pytest and reports `mutants killed 3/3` per task.
 
-## 17. Troubleshooting
+## 17. Check Compatibility and Test Sensitivity
+
+Add one or both of these objects to the maintainer-owned benchmark policy. Use the same policy for collection and scoring, and pin both to code that includes the checks. The five weights stay unchanged, including Git scope at 15%.
+
+```json
+{
+  "contract_compatibility": {
+    "python_calls": [{"path": "units.py", "symbol": "minutes_to_seconds", "keywords": ["minutes"]}],
+    "tests": ["test_units::test_zero_minutes"]
+  },
+  "test_sensitivity": {
+    "controls": [{
+      "id": "rejects-zero",
+      "commit": "<full SHA of the known-bad patch>",
+      "expected_failures": ["test_units::test_zero_minutes"]
+    }]
+  }
+}
+```
+
+**Contract compatibility (opt-in gate).** The example preserves the public call `minutes_to_seconds(minutes=...)` and the rule that zero minutes returns zero. `positional` defaults to `0`; add a second call with `"positional": 1` to preserve the positional form, too. A candidate that renames `minutes` could still pass tests that only call the function positionally. The gate compares the declared call shape and sync/async convention against all three commits and can catch that rename without importing the candidate. It accepts added optional parameters that keep the declared calls valid. It checks direct top-level definitions, not dynamic exports, decorators, or return types. For runtime behavior, class methods, CLI exits or response schemas, name trusted JUnit tests instead. Those tests must already pass on base and reference and cannot be `fail_to_pass` or `holdout` cases. A verified break is `FAIL` in the benchmark area; an unqualified declaration or missing contract evidence is `NEEDS_REVIEW` unless another check already proves a failure.
+
+**Test sensitivity (advisory benchmark health).** Use a distinct known-bad commit descended from base, available in the benchmark repository. In the minute-conversion demo, `regression` in `shas.json` is such a commit: fractional minutes work, but zero raises an error. Pass the policy as `policy:` to the collector or `--policy policy.json` on the CLI. It runs each control once with the same Docker image, runner, and suite and includes `reference.control-<id>.json` and `.xml` in the evidence manifest. Tests listed in `expected_failures` must pass on reference and fail on the control for it to count as caught.
+
+| Control result | What to do |
+| --- | --- |
+| `CAUGHT` | The named assertions reject the wrong patch. A healthy set of controls all show this result. |
+| `SURVIVED` | The suite passed. Add a test that distinguishes the control from the reference. |
+| `MISSED` | The suite failed, but one or more named assertions did not fail. Check that the failure is actually about the behavior under test. |
+| `UNVERIFIED` | Fix the evidence first: examples include an invalid reference, missing files, skipped checks, a different image, or a collector error. |
+
+`SURVIVED` and `MISSED` produce a benchmark health `WARN`. Invalid or absent control evidence is `UNVERIFIED`. Neither status changes the candidate verdict, weight, or exit code. The normal manifest check still applies to the integrity of the whole evidence directory. Review weak benchmarks before relying on them as required checks. Use [mutation testing](#16-test-your-tests-with-mutants) as a separate signal for automatically generated variants.
+
+## 18. Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |

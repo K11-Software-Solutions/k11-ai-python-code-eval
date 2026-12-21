@@ -5,7 +5,9 @@ import subprocess
 import unittest
 
 import hashlib
+import ast
 
+from k11_eval import compatibility
 from k11_eval.score import (EvidenceError, evaluate, markdown, not_applied_report, parse_junit, python_findings, read_apply,
                    read_run, scorecard_html)
 
@@ -13,6 +15,13 @@ from k11_eval.score import (EvidenceError, evaluate, markdown, not_applied_repor
 IMAGE = "sha256:" + "1" * 64
 TARGET = "suite::test_target"
 KEPT = "suite::test_kept"
+
+
+class CompatibilityTests(unittest.TestCase):
+    def test_keyword_named_like_an_optional_positional_only_parameter(self):
+        shape, problem = compatibility.declared_signature(ast.parse("def f(name=None, /, **kwargs): pass"), "f")
+        self.assertIsNone(problem)
+        self.assertIsNone(compatibility.binds(shape[0], {"positional": 0, "keywords": ["name"]}))
 
 
 class ScoreTests(unittest.TestCase):
@@ -61,6 +70,94 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(report["weight_passing"], 100)
         self.assertEqual(report["test_comparisons"][0]["base"], "failure")
         self.assertIn("Required Test Evidence", markdown(report))
+
+    def contract_commits(self, candidate_code, reference_code=None):
+        base_code = "def convert(count, *, unit='min'):\n    return count\n"
+        self.base = self.commit("public API", base_code)
+        self.reference = self.commit("compatible reference", reference_code or base_code.replace("return count", "return count * 60"))
+        self.git("switch", "--detach", self.base)
+        self.head = self.commit("API candidate", candidate_code)
+        self.write_run("base", self.base, 1, '<failure/>', '')
+        self.write_run("reference", self.reference, 0, '', '')
+        self.write_run("candidate", self.head, 0, '', '')
+        self.write_policy(contract_compatibility={"python_calls": [
+            {"path": "model.py", "symbol": "convert", "positional": 1, "keywords": ["unit"]}]})
+
+    def test_declared_call_breaks_even_when_tests_pass(self):
+        self.contract_commits("def convert(count, *, units='min'):\n    return 60 * count\n")
+        report = self.report()
+        self.assertEqual(report["contract_compatibility"]["status"], "FAIL")
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["verdict_summary"]["defect_type"], "contract_break")
+        self.assertIn("unexpected keyword argument", report["contract_compatibility"]["items"][0]["note"])
+        self.assertEqual({item["id"]: item["weight"] for item in report["areas"]}["git"], 15)
+        self.assertIn("Contract compatibility", markdown(report))
+        self.assertIn("Contract compatibility", scorecard_html(report))
+
+    def test_optional_parameter_is_compatible_and_source_is_not_executed(self):
+        self.contract_commits("raise RuntimeError('never execute')\n\n"
+                              "def convert(count, *, unit='min', rounded=False):\n    return 60 * count\n")
+        report = self.report()
+        self.assertEqual(report["contract_compatibility"]["status"], "PASS")
+        self.assertEqual(report["verdict"], "PASS")
+
+    def test_unqualified_reference_is_not_a_candidate_contract_failure(self):
+        changed = "def convert(count, *, units='min'):\n    return 60 * count\n"
+        self.contract_commits(changed, reference_code=changed)
+        report = self.report()
+        self.assertEqual(report["contract_compatibility"]["status"], "NEEDS_REVIEW")
+        self.assertEqual(report["verdict"], "NEEDS_REVIEW")
+        self.assertIn("reference:", report["contract_compatibility"]["items"][0]["note"])
+
+    def test_decorated_call_needs_runtime_contract_evidence(self):
+        self.contract_commits("@wrapper\ndef convert(count, *, unit='min'):\n    return 60 * count\n")
+        self.assertEqual(self.report()["contract_compatibility"]["status"], "NEEDS_REVIEW")
+
+    def test_behavior_contract_flags_a_named_assertion_not_a_skipped_test(self):
+        self.write_policy(contract_compatibility={"tests": [KEPT]})
+        for outcome, exit_code, expected in (("<failure/>", 1, "FAIL"), ("<skipped/>", 0, "NEEDS_REVIEW")):
+            with self.subTest(outcome=outcome):
+                self.write_run("candidate", self.head, exit_code, '', outcome)
+                report = self.report()
+                self.assertEqual(report["contract_compatibility"]["status"], expected)
+                if expected == "FAIL":
+                    self.assertEqual(report["verdict_summary"]["defect_type"], "contract_break")
+
+    def test_bad_contract_and_control_policy_are_rejected(self):
+        cases = [{"contract_compatibility": {"tests": [TARGET]}},
+                 {"contract_compatibility": {"python_calls": [{"path": "../model.py", "symbol": "f"}]}},
+                 {"test_sensitivity": {"controls": [{"id": "../wrong", "commit": self.head, "expected_failures": [KEPT]}]}}]
+        for case in cases:
+            with self.subTest(case=case):
+                self.write_policy(**case)
+                with self.assertRaises(EvidenceError):
+                    self.report()
+
+    def test_benchmark_health_distinguishes_caught_survived_and_wrong_failures(self):
+        control = self.commit("known bad control", "VALUE = 3\n")
+        self.write_policy(test_sensitivity={"controls": [{"id": "wrong", "commit": control, "expected_failures": [KEPT]}]})
+        scenarios = ((1, '', '<failure/>', "CAUGHT", "PASS"), (0, '', '', "SURVIVED", "WARN"),
+                     (1, '<failure/>', '', "MISSED", "WARN"), (2, '', '<error/>', "UNVERIFIED", "UNVERIFIED"),
+                     (0, '', '<skipped/>', "UNVERIFIED", "UNVERIFIED"))
+        for code, target, kept, status, health in scenarios:
+            with self.subTest(status=status, code=code):
+                self.write_run("reference.control-wrong", control, code, target, kept)
+                report = self.report()
+                self.assertEqual(report["test_sensitivity"]["status"], health)
+                self.assertEqual(report["test_sensitivity"]["controls"][0]["status"], status)
+                self.assertEqual(report["verdict"], "PASS")
+                self.assertEqual(report["weight_passing"], 100)
+                self.assertIn("Test sensitivity", markdown(report))
+                self.assertIn("Test sensitivity", scorecard_html(report))
+
+    def test_sensitivity_missing_wrong_image_and_wrong_commit_are_unverified(self):
+        control = self.commit("known bad control", "VALUE = 3\n")
+        self.write_policy(test_sensitivity={"controls": [{"id": "wrong", "commit": control, "expected_failures": [KEPT]}]})
+        self.assertEqual(self.report()["test_sensitivity"]["status"], "UNVERIFIED")
+        for commit, image in ((control, "sha256:" + "e" * 64), (self.head, IMAGE)):
+            with self.subTest(commit=commit, image=image):
+                self.write_run("reference.control-wrong", commit, 1, '', '<failure/>', image=image)
+                self.assertEqual(self.report()["test_sensitivity"]["status"], "UNVERIFIED")
 
     def test_target_fix_with_regression_fails(self):
         self.write_run("candidate", self.head, 1, '', '<failure/>')

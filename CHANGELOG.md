@@ -7,7 +7,9 @@ public interface. The floating `v0` tag always points at the latest 0.x release.
 
 ## Unreleased
 
-Nothing yet.
+### Added
+- Opt-in compatibility gate for declared Python calls and JUnit behavior contracts, without changing rubric weights.
+- Advisory test-sensitivity health reports for maintainer-chosen known-bad controls collected in the same Docker environment.
 
 ## 0.2.0 - 2026-12-16
 

@@ -62,7 +62,7 @@ inputs:
     description: Set true to also run the candidate suite in reverse order and each required test alone. Needs policy.
     default: 'false'
   policy:
-    description: Benchmark policy JSON; its FAIL_TO_PASS and PASS_TO_PASS tests are the ones run alone.
+    description: Trusted benchmark policy JSON for isolated tests, timing and named test-sensitivity controls.
     default: ''
   isolate-limit:
     description: Most required tests to run alone.

@@ -27,7 +27,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
-from . import mutate
+from . import mutate, score
 from .plugins import Runner, register_runner, runners
 
 
@@ -487,7 +487,7 @@ def main(argv=None):
     parser.add_argument("--repeat", type=int, default=1, help="Run each phase this many times to detect flaky tests.")
     parser.add_argument("--order-checks", action="store_true",
                         help="Also run the candidate suite in reverse order and each required test alone (needs --policy).")
-    parser.add_argument("--policy", type=Path, help="Benchmark policy; required tests are the ones run alone.")
+    parser.add_argument("--policy", type=Path, help="Benchmark policy for isolated tests, timing and test-sensitivity controls.")
     parser.add_argument("--isolate-limit", type=int, default=20, help="Most required tests to run alone.")
     parser.add_argument("--static-checks", action="store_true",
                         help="Run ruff and mypy from the image on changed Python files for base and candidate.")
@@ -524,6 +524,7 @@ def main(argv=None):
             raise CollectError("--test-command goes with --runner command, and --runner command needs it")
         if args.candidate_patch is not None and not args.candidate_patch.is_file():
             raise CollectError("--candidate-patch must be a file")
+        controls = score.read_sensitivity_options(score.read_json(args.policy)) if args.policy else []
         image = resolve_image(args.image)
         test_args = runner.default_args if args.test_args is None else args.test_args
         options = {"suite_dir": args.suite, "pytest_args": shlex.split(test_args), "env": parse_env(args.env),
@@ -565,14 +566,28 @@ def main(argv=None):
             record = capture(args.repo, image, directory, phase, sha, order_tests=order_tests, static_paths=static,
                              api_paths=api, **options)
             print(f"{directory.relative_to(evidence) / phase}: exit {record['exit_code']}", file=sys.stderr)
+        plain = {key: value for key, value in options.items() if key not in ("repeat", "perf_tests", "perf_runs")}
+        control_shas = {}
+        for item in controls:
+            ident = item["id"]
+            stem = f"reference.control-{ident}"
+            try:
+                sha = score.sensitivity_commit(args.repo, args.base, args.reference, item)
+                result = capture(args.repo, image, evidence, stem, sha, **plain)
+            except (CollectError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
+                print(f"{stem}: could not collect advisory control: {exc}", file=sys.stderr)
+            else:
+                control_shas[ident] = sha
+                print(f"{stem}: exit {result['exit_code']}", file=sys.stderr)
         if args.mutation_checks:
-            plain = {key: value for key, value in options.items() if key not in ("repeat", "perf_tests", "perf_runs")}
             for record, sha in mutant_commits(args.repo, args.base, args.reference, args.mutation_limit):
                 stem = f"reference.mutant-{record['id'][1:]}"
                 result = capture(args.repo, image, evidence, stem, sha, extra={"mutant": record}, **plain)
                 print(f"{stem} ({record['path']} {record['description']}): exit {result['exit_code']}", file=sys.stderr)
         commits = {"base": args.base, "reference": args.reference,
                    "candidates": {str(directory.relative_to(evidence)) or ".": sha for directory, sha in heads}}
+        if control_shas:
+            commits["test_sensitivity"] = control_shas
         settings = {"runner": args.runner, "test_args": test_args, "repeat": args.repeat, "order_checks": args.order_checks,
                     "static_checks": args.static_checks, "api_checks": args.api_checks, "perf_checks": args.perf_checks,
                     "mutation_checks": args.mutation_limit if args.mutation_checks else 0,

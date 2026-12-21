@@ -15,7 +15,7 @@ import sys
 import warnings
 import xml.etree.ElementTree as ET
 
-from . import mutate, plugins
+from . import compatibility, mutate, plugins
 from . import trace as trace_audit  # registers the built-in agent-trace audit
 
 
@@ -106,6 +106,69 @@ def strings(value, name, allow_empty=False):
     return value
 
 
+def test_ids(value, name, allow_empty=False):
+    ids = strings(value, name, allow_empty)
+    require(all(test.partition("::")[0].strip() and test.partition("::")[2].strip() for test in ids),
+            f"{name} must use classname::name IDs")
+    return ids
+
+
+def read_contract_options(policy, target):
+    if "contract_compatibility" not in policy:
+        return None
+    options = policy["contract_compatibility"]
+    require(isinstance(options, dict) and set(options) <= {"python_calls", "tests"},
+            "contract_compatibility must be an object with python_calls or tests")
+    tests = test_ids(options.get("tests", []), "contract_compatibility.tests", allow_empty=True)
+    require(not target.intersection(tests), "Contract tests must also pass on base, so cannot be FAIL_TO_PASS or HOLDOUT")
+    calls = options.get("python_calls", [])
+    require(isinstance(calls, list) and len(calls) <= 100 and (calls or tests),
+            "contract_compatibility needs at least one test or declared call, with at most 100 calls")
+    normalized, seen = [], set()
+    for call in calls:
+        require(isinstance(call, dict) and {"path", "symbol"} <= set(call) <= {"path", "symbol", "positional", "keywords"},
+                "Each contract call needs path and symbol, with optional positional and keywords")
+        path, symbol = call["path"], call["symbol"]
+        require(isinstance(path, str) and len(path) <= 500 and path.endswith(".py") and "\\" not in path and
+                ":" not in path and all(part not in ("", ".", "..") for part in path.split("/")),
+                "Contract call path must be a repo-relative .py path")
+        require(isinstance(symbol, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", symbol),
+                "Contract call symbol must be a top-level Python function name")
+        count = call.get("positional", 0)
+        keywords = strings(call.get("keywords", []), "contract call keywords", allow_empty=True)
+        require(type(count) is int and 0 <= count <= 64 and len(keywords) <= 64 and
+                all(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key) for key in keywords),
+                "Contract call needs 0 to 64 positional arguments and up to 64 valid keyword names")
+        key = (path, symbol, count, tuple(sorted(keywords)))
+        require(key not in seen, "Duplicate contract call shape")
+        seen.add(key)
+        normalized.append({"path": path, "symbol": symbol, "positional": count, "keywords": keywords})
+    return {"tests": tests, "python_calls": normalized}
+
+
+def read_sensitivity_options(policy):
+    if "test_sensitivity" not in policy:
+        return []
+    settings = policy["test_sensitivity"]
+    require(isinstance(settings, dict) and set(settings) == {"controls"},
+            "test_sensitivity must be an object with controls")
+    controls = settings["controls"]
+    require(isinstance(controls, list) and 1 <= len(controls) <= 20, "test_sensitivity needs 1 to 20 controls")
+    seen = set()
+    for control in controls:
+        require(isinstance(control, dict) and set(control) == {"id", "commit", "expected_failures"},
+                "A sensitivity control needs id, commit and expected_failures")
+        ident, commit = control["id"], control["commit"]
+        require(isinstance(ident, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", ident),
+                "Sensitivity control id must use lowercase letters, digits, dashes or underscores (1 to 64 characters)")
+        require(ident not in seen, f"Duplicate sensitivity control id: {ident}")
+        seen.add(ident)
+        require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit),
+                f"{ident}: sensitivity control commit must be a full lowercase SHA")
+        test_ids(control["expected_failures"], f"{ident}.expected_failures")
+    return controls
+
+
 def read_policy(path):
     policy = read_json(path)
     require(type(policy.get("version")) is int and policy["version"] == 1, "Unsupported policy version")
@@ -145,11 +208,14 @@ def read_policy(path):
         perf_mode = perf.get("mode", "enforce")
         require(perf_mode in {"enforce", "advisory"}, "performance.mode must be enforce or advisory")
         perf = {"tests": tests, "max_slowdown": float(slowdown), "min_seconds": float(floor), "mode": perf_mode}
-    return (set(target) | set(holdout), set(regressions), strings(policy.get("allow_changes"), "allow_changes"),
+    target = set(target) | set(holdout)
+    return (target, set(regressions), strings(policy.get("allow_changes"), "allow_changes"),
             PROTECTED + tuple(strings(policy.get("protect", []), "protect", allow_empty=True)),
             {"anti_gaming": mode, "max_churn_ratio": ratio, "static_checks": static, "performance": perf,
              "holdout": set(holdout), "api_checks": api, "require_manifest": policy.get("require_manifest", False),
-             "checks": enabled, "raw": policy, "mutation": mutation})
+             "checks": enabled, "raw": policy, "mutation": mutation,
+             "contract_compatibility": read_contract_options(policy, target),
+             "test_sensitivity": read_sensitivity_options(policy)})
 
 
 def parse_junit(path, details=False):
@@ -620,6 +686,10 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         reason = "The test evidence is not stable: " + " ".join(extras["unstable"][:3])
         not_defect = "A non-deterministic or order-dependent test is not evidence against the patch until it is explained."
         recommendation = "Find the shared state, time or randomness behind the instability, then rerun."
+    elif extras.get("contract_break"):
+        category, defect_type = "implementation_defect", "contract_break"
+        reason = "The candidate breaks a declared public contract: " + "; ".join(extras["contract_break"][:3]) + "."
+        recommendation = "Restore compatibility or update the trusted contract after an approved breaking change."
     elif (status["python"] == FAIL and extras.get("api_static")) or (status["testing"] == FAIL and extras.get("api_runtime")):
         category, defect_type = "implementation_defect", "hallucinated_api"
         names = [*(extras.get("api_static") or []), *(extras.get("api_runtime") or [])]
@@ -659,6 +729,10 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
         reason = "The patch makes tests pass by detecting the test environment: " + "; ".join(gaming_hits[:2])
         recommendation = "Reject: product code must not change behavior under pytest."
         defect_type = "test_gaming"
+    elif status["benchmark"] == REVIEW and extras.get("contract_review"):
+        category = "needs_decision"
+        reason = "Contract compatibility could not be verified: " + "; ".join(extras["contract_review"][:3]) + "."
+        recommendation = "Verify the declaration on base and reference or collect an explicit trusted contract test."
     elif status["benchmark"] == REVIEW and extras.get("slow") and not gaming_hits:
         category = "needs_decision"
         reason = "Required tests pass, but the candidate is much slower than the reference fix: " + "; ".join(
@@ -696,6 +770,8 @@ def written_verdict(verdict, results, issues, failed, gaming_notes, findings, in
     if extras.get("api_static") and defect_type != "hallucinated_api":
         secondary.append("names that do not exist in the test image: " + "; ".join(extras["api_static"][:3]))
     secondary.extend(extras.get("plugin_secondary") or [])
+    if extras.get("sensitivity_note"):
+        secondary.append(extras["sensitivity_note"])
     if extras.get("surviving_mutants") and category != "task_issue":
         secondary.append(f"{extras['surviving_mutants']} mutant(s) of the reference fix also pass the tests, so the tests "
                          "may accept some wrong fixes")
@@ -1152,6 +1228,98 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def check_contract(repo, trees, runs, issues, options):
+    if options is None:
+        return None
+    items, parsed = [], {}
+    for call in options["python_calls"]:
+        path, symbol = call["path"], call["symbol"]
+        args = ", ".join([*["arg"] * call["positional"], *(f"{name}=..." for name in call["keywords"])])
+        label = f"{path}:{symbol}({args})"
+        mode, status, note = None, PASS, "Declared call binds in base, reference and candidate."
+        for phase in PHASES:
+            blob = trees[phase].get(path)
+            try:
+                if blob not in parsed:
+                    parsed[blob] = ast.parse(blob_source(repo, blob)) if blob else ast.Module(body=[])
+                signature, unknown = compatibility.declared_signature(parsed[blob], symbol)
+            except (ValueError, SyntaxError, RecursionError, subprocess.SubprocessError, OSError):
+                signature, unknown = None, "source is not a readable Python definition"
+            if unknown:
+                status, note = REVIEW, f"{phase}: {unknown}."
+            elif signature is None:
+                status, note = (FAIL if phase == "candidate" else REVIEW), f"{phase}: direct definition is missing."
+            else:
+                shape, is_async = signature
+                problem = compatibility.binds(shape, call) or (
+                    "sync/async calling convention changed" if mode is not None and mode != is_async else None)
+                mode = is_async
+                if problem:
+                    status, note = (FAIL if phase == "candidate" else REVIEW), f"{phase}: {problem}."
+            if status != PASS:
+                break
+        items.append({"kind": "python_call", "id": label, "status": status, "note": note})
+    for test in options["tests"]:
+        outcomes = {phase: runs.get(phase, {}).get("tests", {}).get(test, "unverified") for phase in PHASES}
+        if issues or any(outcomes[phase] != "pass" for phase in ("base", "reference")):
+            status = REVIEW
+        else:
+            status = {"pass": PASS, "failure": FAIL}.get(outcomes["candidate"], REVIEW)
+        note = ", ".join(f"{phase}: {value}" for phase, value in outcomes.items())
+        if issues:
+            note += "; run evidence cannot be trusted"
+        items.append({"kind": "test", "id": test, "status": status, "note": note, **outcomes})
+    statuses = {item["status"] for item in items}
+    return {"status": FAIL if FAIL in statuses else REVIEW if REVIEW in statuses else PASS, "items": items}
+
+
+def sensitivity_commit(repo, base, reference, control):
+    commit = sha_commit(repo, control["commit"])
+    require(commit not in (base, reference), f"{control['id']}: a control must be distinct from base and reference")
+    try:
+        git(repo, "merge-base", "--is-ancestor", base, commit)
+    except subprocess.CalledProcessError as exc:
+        raise EvidenceError(f"{control['id']}: base must be an ancestor of the control") from exc
+    return commit
+
+
+def check_sensitivity(repo, evidence, commits, runs, target, regressions, controls, manifest_issues):
+    if not controls:
+        return None
+    reference = runs.get("reference", {})
+    base = runs.get("base", {})
+    before, expected = base.get("tests", {}), reference.get("tests", {})
+    qualified = (not manifest_issues and reference.get("exit_code") == 0 and base.get("image") == reference.get("image")
+                 and set(before) == set(expected) and {test for test, outcome in before.items() if outcome == "failure"} == target
+                 and all(before.get(test) == "pass" for test in regressions)
+                 and all(expected.get(test) == "pass" for test in target | regressions))
+    items = []
+    for control in controls:
+        ident, required = control["id"], control["expected_failures"]
+        observed, status = [], "UNVERIFIED"
+        try:
+            require(qualified, "first qualify base and reference evidence")
+            require(all(expected.get(test) == "pass" for test in required), "expected failures must pass on reference")
+            commit = sensitivity_commit(repo, commits["base"], commits["reference"], control)
+            run = read_run(evidence, f"reference.control-{ident}", commit)
+            require(run["image"] == reference["image"], "control used a different Docker image")
+            require(set(run["tests"]) == set(expected), "control test inventory differs from reference")
+            require(all(run["tests"][test] != "skipped" for test in required), "a named assertion was skipped in the control")
+            observed = sorted(test for test, outcome in run["tests"].items() if outcome == "failure")
+            if set(required) <= set(observed):
+                status, note = "CAUGHT", "All named assertions caught the wrong patch."
+            elif not observed:
+                status, note = "SURVIVED", "The wrong patch passed the suite. Add assertions for the named behavior."
+            else:
+                status, note = "MISSED", "The suite failed, but not on every named assertion for this behavior."
+        except (ValueError, OSError, ET.ParseError, subprocess.SubprocessError) as exc:
+            note = str(exc)
+        items.append({**control, "status": status, "observed_failures": observed, "note": note})
+    states = {item["status"] for item in items}
+    health = "WARN" if states & {"SURVIVED", "MISSED"} else "UNVERIFIED" if "UNVERIFIED" in states else PASS
+    return {"status": health, "controls": items}
+
+
 def check_matrix(runs, target, regressions):
     base, ref, head = (runs[key]["tests"] for key in PHASES)
     required = target | regressions
@@ -1323,6 +1491,14 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
         benchmark["notes"].extend(notes)
         if mutation_escalation == REVIEW and benchmark["status"] == PASS:
             benchmark["status"] = REVIEW
+    contract = check_contract(repo, dict(zip(PHASES, (before, reference_tree, after))), runs, issues,
+                              options["contract_compatibility"])
+    sensitivity = check_sensitivity(repo, evidence, commits, runs, target, regressions, options["test_sensitivity"],
+                                    manifest_issues)
+    if contract:
+        benchmark["notes"].append(f"Contract compatibility: {contract['status']} for {len(contract['items'])} declaration(s).")
+        if contract["status"] == FAIL or (contract["status"] == REVIEW and benchmark["status"] == PASS):
+            benchmark["status"] = contract["status"]
     results = dict(zip((key for key, _, _ in AREAS), (python, testing, docker, benchmark, scope)))
     check_details, plugin_secondary = apply_checks(repo, evidence, options, commits, changed, runs, results, annotations,
                                                    {"trace": Path(trace)} if trace else None)
@@ -1335,6 +1511,12 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
                             if outcome == "pass" and candidate_tests.get(test) != "pass" and test not in failed_tests)
     verdict = FAIL if FAIL in statuses else REVIEW if REVIEW in statuses else PASS
     validation = task_validation(runs, issues, target, regressions, stability, mutation)
+    if sensitivity:
+        validation.append({"check": "Named known-bad controls are rejected by the specified assertions (advisory)",
+                           "status": {PASS: "pass", "WARN": "warn", "UNVERIFIED": "unverified"}[sensitivity["status"]]})
+    contract_items = contract["items"] if contract else []
+    sensitivity_note = (f"test sensitivity is {sensitivity['status']}: see named controls before relying on this benchmark"
+                        if sensitivity and sensitivity["status"] != PASS else "")
     quality = sum(item.get("rule") == "python-quality" for item in annotations)
     extras = {"static_new": static_new, "static_fail": static_status == FAIL, "slow": slow,
               "perf_hints": sum(item.get("rule") == "python-performance" for item in annotations),
@@ -1342,6 +1524,9 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
               "api_static": api_hits, "api_runtime": runtime_api_errors(runs) if not issues else [],
               "partial": partial_fix(runs, target, options["holdout"]) if testing["status"] == FAIL else None,
               "plugin_secondary": plugin_secondary,
+              "contract_break": [f"{item['id']}: {item['note']}" for item in contract_items if item["status"] == FAIL],
+              "contract_review": [f"{item['id']}: {item['note']}" for item in contract_items if item["status"] == REVIEW],
+              "sensitivity_note": sensitivity_note,
               "surviving_mutants": mutation["survived"] if mutation and mutation["score"] is not None else 0,
               "weak_tests": (f"{mutation['survived']} of {mutation['killed'] + mutation['survived']} mutants of the "
                              "reference fix") if mutation_escalation == REVIEW else "",
@@ -1356,6 +1541,8 @@ def evaluate(repo, policy, evidence, base, reference, head, provenance=None, att
             "commits": commits, "changed_paths": changed, "test_comparisons": comparisons,
             "failed_tests": failed_tests, "annotations": annotations[:MAX_ANNOTATIONS], "performance": performance,
             "provenance": details, "candidate_patch": candidate_patch, "checks": check_details, "mutation": mutation,
+            **({"contract_compatibility": contract} if contract else {}),
+            **({"test_sensitivity": sensitivity} if sensitivity else {}),
             "areas": [{"id": key, "name": name, "weight": weight, **results[key]} for key, name, weight in AREAS],
             "manual_review": "Check task ambiguity, test fairness, hard-coding and whether the patch fixes the root cause. Status is not independent attestation of the supplied artifacts."}
 
@@ -1421,6 +1608,23 @@ def trace_details(report):
     return details if "stats" in details else None
 
 
+def optional_rubric_tables(report):
+    contract = report.get("contract_compatibility")
+    if contract:
+        yield "Contract compatibility", f"{contract['status']} (opt-in gate)", ("Declaration", "Status", "Evidence"), [
+            (item["id"], item["status"], item["note"]) for item in contract["items"]]
+    sensitivity = report.get("test_sensitivity")
+    if sensitivity:
+        def show(tests):
+            suffix = f" (+{len(tests) - 8} more)" if len(tests) > 8 else ""
+            return (", ".join(tests[:8]) or "None") + suffix
+
+        yield "Test sensitivity", f"{sensitivity['status']} (advisory benchmark health check)", (
+            "Control", "Status", "Expected failures", "Observed failures", "Evidence"), [
+            (item["id"], item["status"], show(item["expected_failures"]), show(item["observed_failures"]), item["note"])
+            for item in sensitivity["controls"]]
+
+
 def markdown(report):
     def safe(s):
         return re.sub(r"[&<>\\`*\[\]|~]", lambda m: f"&#{ord(m[0])};", s.replace("\n", " ").replace("\r", " "))
@@ -1448,6 +1652,10 @@ def markdown(report):
                   "| --- | --- | --- | --- | --- |"])
     for item in report["test_comparisons"]:
         lines.append("| " + " | ".join(safe(item[key]) for key in ("id", "group", *PHASES)) + " |")
+    for title, description, columns, rows in optional_rubric_tables(report):
+        lines.extend(["", f"## {title}", "", description, "", "| " + " | ".join(columns) + " |",
+                      "| " + " | ".join("---" for _ in columns) + " |"])
+        lines.extend("| " + " | ".join(safe(cell) for cell in row) + " |" for row in rows)
     perf = report.get("performance")
     if perf and perf.get("tests"):
         lines.extend(["", f"## Performance (flag above {perf['max_slowdown']:g}x the reference, {perf['mode']})", "",
@@ -1603,6 +1811,11 @@ def scorecard_html(report):
         cells = "".join(f'<td class="o-{esc(item[phase])}">{esc(item[phase])}</td>' for phase in PHASES)
         parts.append(f'<tr><td><code>{esc(item["id"])}</code></td><td>{esc(item["group"])}</td>{cells}</tr>')
     parts.append('</table>')
+    for title, description, columns, rows in optional_rubric_tables(report):
+        parts.append(f'<h2>{esc(title)}</h2><p class="sub">{esc(description)}</p><table><tr>'
+                     + "".join(f'<th>{esc(column)}</th>' for column in columns) + '</tr>'
+                     + "".join('<tr>' + "".join(f'<td>{esc(cell)}</td>' for cell in row) + '</tr>' for row in rows)
+                     + '</table>')
     if report.get("failed_tests"):
         parts.append('<h2>Tests that did not pass on the candidate</h2><ul>'
                      + "".join(f"<li><code>{esc(test)}</code></li>" for test in report["failed_tests"]) + '</ul>')

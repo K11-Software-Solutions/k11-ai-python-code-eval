@@ -196,6 +196,39 @@
     "checks": {
       "type": "object"
     },
+    "contract_compatibility": {
+      "type": "object",
+      "required": ["status", "items"],
+      "properties": {
+        "status": {"enum": ["PASS", "FAIL", "NEEDS_REVIEW"]},
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["kind", "id", "status", "note"],
+            "properties": {
+              "kind": {"enum": ["python_call", "test"]},
+              "status": {"enum": ["PASS", "FAIL", "NEEDS_REVIEW"]}
+            }
+          }
+        }
+      }
+    },
+    "test_sensitivity": {
+      "type": "object",
+      "required": ["status", "controls"],
+      "properties": {
+        "status": {"enum": ["PASS", "WARN", "UNVERIFIED"]},
+        "controls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "commit", "status", "expected_failures", "observed_failures", "note"],
+            "properties": {"status": {"enum": ["CAUGHT", "SURVIVED", "MISSED", "UNVERIFIED"]}}
+          }
+        }
+      }
+    },
     "advisory_judge": {
       "type": "object"
     },

@@ -13,6 +13,38 @@ from k11_eval.collect import CollectError, docker_command, export_snapshot, norm
 
 
 class CollectTests(unittest.TestCase):
+    def test_collects_named_controls_in_manifest_without_candidate_reruns(self):
+        base, reference, head, control = (letter * 40 for letter in "abcd")
+        phases = {}
+
+        def fake_capture(repo, image, evidence, phase, sha, **options):
+            phases[phase] = (sha, options)
+            record = {"exit_code": 1 if phase.startswith("reference.control-") else 0, "commit": sha}
+            (evidence / f"{phase}.json").write_text(json.dumps(record), encoding="utf-8")
+            (evidence / f"{phase}.xml").write_text("<testsuite/>", encoding="utf-8")
+            return record
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            policy = root / "policy.json"
+            policy.write_text(json.dumps({"test_sensitivity": {"controls": [
+                {"id": "wrong-input", "commit": control, "expected_failures": ["suite::test_input"]},
+                {"id": "missing", "commit": "e" * 40, "expected_failures": ["suite::test_input"]}]}}), encoding="utf-8")
+            with (mock.patch.object(collect, "resolve_image", return_value="sha256:" + "a" * 64),
+                  mock.patch.object(collect, "changed_python", return_value=[]),
+                  mock.patch.object(score, "sensitivity_commit", side_effect=[control, ValueError("control unavailable")]),
+                  mock.patch.object(collect, "capture", side_effect=fake_capture)):
+                rc = collect.main(["--repo", temp, "--image", "test", "--base", base, "--reference", reference,
+                                   "--head", head, "--repeat", "2", "--policy", str(policy),
+                                   "--evidence", str(root / "evidence")])
+            self.assertEqual(rc, 0)
+            self.assertEqual(phases["reference"][1]["pytest_args"], phases["reference.control-wrong-input"][1]["pytest_args"])
+            self.assertNotIn("repeat", phases["reference.control-wrong-input"][1])
+            manifest = score.read_json(root / "evidence/manifest.json")
+            self.assertEqual(manifest["commits"]["test_sensitivity"], {"wrong-input": control})
+            self.assertIn("reference.control-wrong-input.xml", manifest["files"])
+            self.assertNotIn("reference.control-missing.xml", manifest["files"])
+
     def test_snapshot_comes_from_git_objects_not_the_worktree(self):
         with TemporaryDirectory() as temp:
             repo = Path(temp) / "repo"
